@@ -596,6 +596,50 @@ async def test_subscribe_waits_for_run_start_to_commit():
             assert run_task.done()
 
 
+async def test_cancelled_subscriber_does_not_cancel_other_run_start_waiters():
+    fake = FakeServer()
+    event = values_event(seq=1, value="saved")
+    fake.script([event, lifecycle_completed_event(seq=2)])
+    command_received = asyncio.Event()
+    commit_command = asyncio.Event()
+
+    async def serve(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/commands"):
+            command_received.set()
+            await commit_command.wait()
+        return await fake._handle_request(request)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(serve), base_url="http://test"
+    ) as raw:
+        threads = ThreadsClient(HttpClient(raw))
+        async with threads.stream(assistant_id="agent") as thread:
+            run_task = asyncio.create_task(thread.run.start(input={}))
+            await command_received.wait()
+
+            async def consume_values():
+                return [item async for item in thread.subscribe(["values"])]
+
+            cancelled = asyncio.create_task(consume_values())
+            remaining = asyncio.create_task(consume_values())
+            try:
+                # Let both subscriptions wait for the pending run.start.
+                await asyncio.sleep(0)
+                cancelled.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await cancelled
+                commit_command.set()
+                assert await run_task == {"run_id": "run-1"}
+                assert await asyncio.wait_for(remaining, timeout=1.0) == [event]
+            finally:
+                commit_command.set()
+                for task in (cancelled, remaining, run_task):
+                    task.cancel()
+                await asyncio.gather(
+                    cancelled, remaining, run_task, return_exceptions=True
+                )
+
+
 async def test_run_respond_dispatches_input_respond_command():
     fake = FakeServer()
     asgi = httpx.ASGITransport(app=fake.app)
