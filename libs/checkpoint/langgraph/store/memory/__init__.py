@@ -248,12 +248,18 @@ class InMemoryStore(BaseStore):
                 for key, filter_value in op.filter.items()
             )
 
-        # Without a filter or a query embedding, the caller keeps only
-        # filtered[offset:offset + limit], so stop collecting there. Negative
-        # bounds keep the full scan, since a slice counts them from the end.
+        # Without a query embedding, the caller keeps only
+        # filtered[offset:offset + limit]. Stop collecting for unfiltered
+        # searches and filters made only of JSON scalar equality values; nested
+        # and operator filters keep the full scan. Negative bounds also keep
+        # the full scan, since a slice counts them from the end.
+        scalar_filter = not op.filter or all(
+            type(value) in (str, int, float, bool, type(None))
+            for value in op.filter.values()
+        )
         stop = (
             op.offset + op.limit
-            if not op.filter
+            if scalar_filter
             and not (op.query and self.embeddings)
             and min(op.offset, op.limit) >= 0
             else None
