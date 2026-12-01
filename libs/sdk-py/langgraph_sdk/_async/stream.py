@@ -1045,7 +1045,7 @@ class ToolCallHandle:
 
 
 class _ToolCallsProjection:
-    """Typed projection for root-scope `thread.tool_calls`."""
+    """Yield root-scope tool calls while decoding their events independently."""
 
     def __init__(
         self, thread: AsyncThreadStream, namespace: list[str] | None = None
@@ -1059,8 +1059,13 @@ class _ToolCallsProjection:
     async def _tool_calls_iter(self) -> AsyncGenerator[ToolCallHandle, None]:
         if self._thread._transport is None:
             raise RuntimeError("AsyncThreadStream not entered - use `async with`.")
+        if self._thread._closed:
+            return
         params = _exact_namespace_params(["tools"], self._namespace)
-        sub = self._thread._register_subscription(params)
+        handles: asyncio.Queue[ToolCallHandle] = asyncio.Queue(
+            maxsize=self._thread._max_queue_size
+        )
+        changed = asyncio.Event()
         decoder = ToolCallsDecoder(
             namespace=self._namespace,
             handle_factory=lambda *, tool_call_id, name, input, namespace: (
@@ -1072,39 +1077,87 @@ class _ToolCallsProjection:
                 )
             ),
         )
-        registered: list[ToolCallHandle] = []
+
+        async def decode() -> None:
+            registered: list[ToolCallHandle] = []
+            failure: BaseException | None = None
+            try:
+                async with contextlib.aclosing(
+                    self._thread._subscription_iter(params)
+                ) as events:
+                    async for item in events:
+                        for handle in decoder.feed(item):
+                            # Blocking on a full queue could stall a caller
+                            # waiting for a previously delivered tool result.
+                            try:
+                                handles.put_nowait(handle)
+                            except asyncio.QueueFull:
+                                handle.output.cancel()
+                                raise
+                            self._thread._register_active_tool_call(handle)
+                            registered.append(handle)
+                            changed.set()
+            except BaseException as exc:
+                failure = exc
+                raise
+            finally:
+                for handle in registered:
+                    self._thread._unregister_active_tool_call(handle)
+                err: BaseException | None = (
+                    failure if isinstance(failure, Exception) else None
+                )
+                if err is None:
+                    err = (
+                        asyncio.CancelledError()
+                        if self._thread._closed
+                        else RuntimeError(
+                            "Tool call stream closed before terminal tool event."
+                        )
+                    )
+                    run_done = self._thread._run_done
+                    if (
+                        run_done is not None
+                        and run_done.done()
+                        and not run_done.cancelled()
+                    ):
+                        err = run_done.result().error or err
+                cleanup_error: asyncio.QueueFull | None = None
+                for handle in registered:
+                    try:
+                        handle._fail(err)
+                    except asyncio.QueueFull as exc:
+                        # The output was settled before the sentinel was queued.
+                        cleanup_error = cleanup_error or exc
+                if failure is None and cleanup_error is not None:
+                    raise cleanup_error
+
+        def decode_done(task: asyncio.Task[None]) -> None:
+            self._thread._tool_call_tasks.discard(task)
+            if not task.cancelled():
+                task.exception()
+            changed.set()
+
+        task = asyncio.create_task(decode())
+        self._thread._tool_call_tasks.add(task)
+        task.add_done_callback(decode_done)
         try:
-            await self._thread._reconcile_stream(params)
-            self._thread._ensure_fanout_running()
             while True:
-                item = await sub.queue.get()
-                if item is None:
+                await changed.wait()
+                while not handles.empty():
+                    yield handles.get_nowait()
+                if task.done():
+                    if not task.cancelled() or not self._thread._closed:
+                        task.result()
                     return
-                for handle in decoder.feed(item):
-                    self._thread._register_active_tool_call(handle)
-                    registered.append(handle)
-                    yield handle
+                changed.clear()
         finally:
-            # Read terminal error from _run_done if it is already resolved.
-            # We do NOT block here: callers who need a terminal observation
-            # should await `thread.output` directly. Blocking in iterator
-            # teardown would stall every early break or exception exit for
-            # up to the full shield-wait timeout (previously 1 s).
-            run_done = self._thread._run_done
-            terminal_err: BaseException | None = None
-            if run_done is not None and run_done.done() and not run_done.cancelled():
-                terminal = run_done.result()
-                terminal_err = terminal.error
-            err: BaseException = (
-                terminal_err
-                if terminal_err is not None
-                else RuntimeError("Tool call stream closed before terminal tool event.")
-            )
-            for handle in list(decoder._active.values()):
-                handle._fail(err)
-            for handle in registered:
-                self._thread._unregister_active_tool_call(handle)
-            self._thread._unregister_subscription(sub.id)
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+            while not handles.empty():
+                output = handles.get_nowait().output
+                if output.done() and not output.cancelled():
+                    output.exception()
 
 
 class _ExtensionsProjection:
@@ -1230,6 +1283,7 @@ class AsyncThreadStream:
         self._cursor: int | None = None
         self._active_message_streams: set[AsyncChatModelStream] = set()
         self._active_tool_calls: set[ToolCallHandle] = set()
+        self._tool_call_tasks: set[asyncio.Task[None]] = set()
         # Root-scope inbox: populated by `_SubgraphsProjection` when it consumes
         # messages events at namespace `[]` so that `thread.messages` can drain
         # them even after the shared SSE has ended (dedup prevents replay).
@@ -1312,6 +1366,11 @@ class AsyncThreadStream:
         run_done = self._run_done
         if run_done is not None and not run_done.done():
             run_done.cancel()
+        tool_call_tasks = list(self._tool_call_tasks)
+        for task in tool_call_tasks:
+            task.cancel()
+        if tool_call_tasks:
+            await asyncio.gather(*tool_call_tasks, return_exceptions=True)
         if self._lifecycle_watcher_task is not None:
             self._lifecycle_watcher_task.cancel()
             with contextlib.suppress(Exception, asyncio.CancelledError):
@@ -1446,9 +1505,9 @@ class AsyncThreadStream:
 
         Note:
             Handles and streams are yielded eagerly (before their sub-stream
-            completes), so items arrive interleaved in real time. To receive a
-            fully-resolved handle (output already populated), use the dedicated
-            `thread.tool_calls` / `thread.messages` projections instead.
+            completes), so items arrive interleaved in real time. Use the
+            dedicated `thread.tool_calls` projection to await a tool's output
+            or read its deltas inside the projection loop.
         """
         validate_interleave_channels(channels)
         if self._transport is None:

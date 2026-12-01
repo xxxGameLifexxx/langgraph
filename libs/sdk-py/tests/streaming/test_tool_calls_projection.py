@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing, suppress
+from typing import Any, cast
 
 import httpx
+import orjson
 import pytest
 
 from langgraph_sdk._async.http import HttpClient
 from langgraph_sdk._async.stream import ToolCallHandle
 from langgraph_sdk._async.threads import ThreadsClient
+from langgraph_sdk.client import LangGraphClient
 from streaming._events import (
     lifecycle_completed_event,
     lifecycle_errored_event,
@@ -22,6 +26,45 @@ from streaming._events import (
     tool_started_event,
 )
 from streaming._fake_server import FakeServer
+
+
+class _GatedEvents(httpx.AsyncByteStream):
+    def __init__(self, events: list[dict[str, Any]], finish: asyncio.Event) -> None:
+        self._events = events
+        self._finish = finish
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for i, event in enumerate(self._events, start=1):
+            if i == len(self._events):
+                await self._finish.wait()
+            yield b"event: message\ndata: " + orjson.dumps(event) + b"\n\n"
+            await asyncio.sleep(0)
+
+
+class _GatedToolServer(FakeServer):
+    """Keep the tool and lifecycle streams open until the test permits completion."""
+
+    def __init__(self, tool_events: list[dict[str, Any]] | None = None) -> None:
+        super().__init__()
+        self.finish_tool = asyncio.Event()
+        self.tool_events = tool_events or [
+            tool_started_event(seq=1),
+            tool_output_delta_event(seq=2, delta="partial"),
+            tool_finished_event(seq=3, output="result"),
+        ]
+
+    async def _handle_request(self, request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/stream/events"):
+            return await super()._handle_request(request)
+        channels = orjson.loads(request.content)["channels"]
+        events = [lifecycle_completed_event(seq=4)]
+        if "tools" in channels:
+            events = self.tool_events
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_GatedEvents(events, self.finish_tool),
+        )
 
 
 async def test_tool_calls_subscribes_to_tools_channel():
@@ -78,6 +121,36 @@ async def test_tool_calls_yields_handle_deltas_and_output():
     assert await call.output == {"temperature": 68}
 
 
+@pytest.mark.parametrize("read_deltas", [False, True], ids=["output", "deltas"])
+async def test_tool_calls_can_be_consumed_inside_projection_loop(read_deltas: bool):
+    fake = _GatedToolServer()
+    async with (
+        httpx.AsyncClient(transport=fake.transport, base_url="http://test") as raw,
+        LangGraphClient(raw).threads.stream(assistant_id="agent") as thread,
+    ):
+        await thread.run.start(input={})
+        calls = cast("AsyncGenerator[ToolCallHandle, None]", aiter(thread.tool_calls))
+
+        async def consume():
+            results = []
+            async for call in calls:
+                assert not call.output.done()
+                if read_deltas:
+                    deltas = []
+                    async for delta in call.deltas:
+                        assert not call.output.done()
+                        deltas.append(delta)
+                        fake.finish_tool.set()
+                    assert deltas == ["partial"]
+                else:
+                    fake.finish_tool.set()
+                results.append(await call.output)
+            return results
+
+        async with aclosing(calls):
+            assert await asyncio.wait_for(consume(), timeout=1) == ["result"]
+
+
 async def test_tool_calls_multiple_concurrent_calls_route_by_id():
     fake = FakeServer()
     fake.script(
@@ -87,8 +160,8 @@ async def test_tool_calls_multiple_concurrent_calls_route_by_id():
             tool_started_event(seq=2, tool_call_id="call-b", tool_name="beta"),
             tool_output_delta_event(seq=3, tool_call_id="call-b", delta="b1"),
             tool_output_delta_event(seq=4, tool_call_id="call-a", delta="a1"),
-            tool_finished_event(seq=5, tool_call_id="call-a", output="A"),
-            tool_finished_event(seq=6, tool_call_id="call-b", output="B"),
+            tool_finished_event(seq=5, tool_call_id="call-b", output="B"),
+            tool_finished_event(seq=6, tool_call_id="call-a", output="A"),
             lifecycle_completed_event(seq=7),
         ]
     )
@@ -99,8 +172,8 @@ async def test_tool_calls_multiple_concurrent_calls_route_by_id():
             await thread.run.start(input={})
             calls = [call async for call in thread.tool_calls]
 
+    assert [call.tool_call_id for call in calls] == ["call-a", "call-b"]
     by_id = {call.tool_call_id: call for call in calls}
-    assert set(by_id) == {"call-a", "call-b"}
     assert [delta async for delta in by_id["call-a"].deltas] == ["a1"]
     assert [delta async for delta in by_id["call-b"].deltas] == ["b1"]
     assert await by_id["call-a"].output == "A"
@@ -201,29 +274,114 @@ async def test_tool_calls_explicit_aclose_does_not_block_1s():
     the generator before any lifecycle terminal event arrives, this caused a
     mandatory 1-second stall per iterator close.
     """
-    fake = FakeServer()
-    # Script has a started lifecycle and one tool, but NO terminal lifecycle.
-    # If the shield-wait is present, aclose() will block for 1s.
-    fake.script(
+    fake = _GatedToolServer()
+    async with (
+        httpx.AsyncClient(transport=fake.transport, base_url="http://test") as raw,
+        LangGraphClient(raw).threads.stream(assistant_id="agent") as thread,
+    ):
+        await thread.run.start(input={})
+        calls = cast("AsyncGenerator[ToolCallHandle, None]", aiter(thread.tool_calls))
+        call = await asyncio.wait_for(anext(calls), timeout=1)
+        start = time.monotonic()
+        await calls.aclose()
+        elapsed = time.monotonic() - start
+        assert not thread._tool_call_tasks
+        assert not thread._subscriptions
+        with pytest.raises(RuntimeError, match="closed before terminal tool event"):
+            await asyncio.wait_for(call.output, timeout=1)
+    assert elapsed < 0.5, f"tool_calls aclose() took {elapsed:.3f}s (expected <0.5s)"
+
+
+async def test_thread_close_releases_suspended_tool_projection():
+    fake = _GatedToolServer()
+    async with (
+        httpx.AsyncClient(transport=fake.transport, base_url="http://test") as raw,
+        LangGraphClient(raw).threads.stream(assistant_id="agent") as thread,
+    ):
+        await thread.run.start(input={})
+        calls = cast("AsyncGenerator[ToolCallHandle, None]", aiter(thread.tool_calls))
+        async with aclosing(calls):
+            call = await asyncio.wait_for(anext(calls), timeout=1)
+            await asyncio.wait_for(thread.close(), timeout=1)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(call.output, timeout=1)
+            assert await asyncio.wait_for(anext(calls, None), timeout=1) is None
+            assert not thread._tool_call_tasks
+            assert not thread._subscriptions
+
+
+async def test_tool_calls_propagates_run_start_cancellation():
+    command_started = asyncio.Event()
+
+    async def block_start(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/commands")
+        command_started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("run.start should be cancelled")
+
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(block_start), base_url="http://test"
+        ) as raw,
+        LangGraphClient(raw).threads.stream(assistant_id="agent") as thread,
+    ):
+        calls = cast("AsyncGenerator[ToolCallHandle, None]", aiter(thread.tool_calls))
+
+        async def wait_for_subscription() -> None:
+            while not thread._subscriptions:
+                await asyncio.sleep(0)
+
+        async with aclosing(calls):
+            start = asyncio.create_task(thread.run.start(input={}))
+            read = asyncio.create_task(anext(calls))
+            try:
+                await asyncio.wait_for(command_started.wait(), timeout=1)
+                await asyncio.wait_for(wait_for_subscription(), timeout=1)
+                start.cancel()
+                results = await asyncio.wait_for(
+                    asyncio.gather(start, read, return_exceptions=True), timeout=1
+                )
+            finally:
+                start.cancel()
+                read.cancel()
+                await asyncio.gather(start, read, return_exceptions=True)
+
+    assert [type(result) for result in results] == [asyncio.CancelledError] * 2
+
+
+async def test_tool_calls_teardown_settles_other_outputs_when_one_delta_queue_is_full():
+    fake = _GatedToolServer(
         [
-            lifecycle_started_event(seq=0),
-            tool_started_event(seq=1, tool_call_id="call-1"),
+            tool_started_event(seq=1, tool_call_id="call-a"),
+            tool_started_event(seq=2, tool_call_id="call-b"),
+            *(
+                tool_output_delta_event(seq=seq, tool_call_id="call-a", delta="a")
+                for seq in range(3, 1027)
+            ),
+            tool_started_event(seq=1027, tool_call_id="call-c"),
+            tool_finished_event(seq=1028, tool_call_id="call-a"),
         ]
     )
-    asgi = httpx.ASGITransport(app=fake.app)
-    async with httpx.AsyncClient(transport=asgi, base_url="http://test") as raw:
-        threads = ThreadsClient(HttpClient(raw))
-        async with threads.stream(thread_id="t-1", assistant_id="agent") as thread:
-            await thread.run.start(input={})
-            # _tool_calls_iter() is an AsyncGenerator; cast so the type checker
-            # knows aclose() is available without a bare AsyncIterator protocol.
+    async with (
+        httpx.AsyncClient(transport=fake.transport, base_url="http://test") as raw,
+        LangGraphClient(raw).threads.stream(assistant_id="agent") as thread,
+    ):
+        await thread.run.start(input={})
+        calls = cast("AsyncGenerator[ToolCallHandle, None]", aiter(thread.tool_calls))
+        async with aclosing(calls):
+            handles = [
+                await asyncio.wait_for(anext(calls), timeout=1) for _ in range(3)
+            ]
+            # The baseline can raise on the first handle's full delta queue.
+            # Its later thread close must still settle every handle's output.
+            with suppress(asyncio.QueueFull):
+                await calls.aclose()
 
-            gen: AsyncGenerator = thread.tool_calls._tool_calls_iter()
-            _call = await gen.__anext__()  # receive the one tool-started handle
-            start = time.monotonic()
-            await gen.aclose()  # explicitly close — must not stall 1s
-            elapsed = time.monotonic() - start
-    assert elapsed < 0.5, f"tool_calls aclose() took {elapsed:.3f}s (expected <0.5s)"
+    assert [handle.tool_call_id for handle in handles] == ["call-a", "call-b", "call-c"]
+    for handle in handles:
+        if handle.output.done():
+            handle.output.exception()
+    assert all(handle.output.done() for handle in handles)
 
 
 def test_tool_call_handle_deltas_queue_is_bounded():
