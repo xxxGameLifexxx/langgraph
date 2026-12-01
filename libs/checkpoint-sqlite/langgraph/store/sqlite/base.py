@@ -87,6 +87,19 @@ CREATE TABLE IF NOT EXISTS store_vectors (
 """,
 ]
 
+_MIGRATION_SAVEPOINT = "langgraph_store_migration"
+
+
+def _migration_script(sql: str, table: str, version: int) -> str:
+    # Include the savepoint in the script because executescript can implicitly
+    # commit a pending transaction before it runs the supplied statements.
+    return f"""
+        SAVEPOINT {_MIGRATION_SAVEPOINT};
+        {sql}
+        INSERT INTO {table} (v) VALUES ({version});
+        RELEASE {_MIGRATION_SAVEPOINT};
+        """
+
 
 class SqliteIndexConfig(IndexConfig):
     """Configuration for vector embeddings in SQLite store."""
@@ -1092,8 +1105,7 @@ class SqliteStore(BaseSqliteStore, BaseStore):
 
             # Apply migrations
             for v, sql in enumerate(self.MIGRATIONS[version + 1 :], start=version + 1):
-                self.conn.executescript(sql)
-                self.conn.execute("INSERT INTO store_migrations (v) VALUES (?)", (v,))
+                self._apply_migration(sql, "store_migrations", v)
 
             # Apply vector migrations if index config is provided
             if self.index_config:
@@ -1123,12 +1135,22 @@ class SqliteStore(BaseSqliteStore, BaseStore):
                 for v, sql in enumerate(
                     self.VECTOR_MIGRATIONS[version + 1 :], start=version + 1
                 ):
-                    self.conn.executescript(sql)
-                    self.conn.execute(
-                        "INSERT INTO vector_migrations (v) VALUES (?)", (v,)
-                    )
+                    self._apply_migration(sql, "vector_migrations", v)
 
             self.is_setup = True
+
+    def _apply_migration(self, sql: str, table: str, version: int) -> None:
+        try:
+            self.conn.executescript(_migration_script(sql, table, version))
+        except BaseException:
+            try:
+                self.conn.execute(f"ROLLBACK TO {_MIGRATION_SAVEPOINT}")
+            except sqlite3.OperationalError as error:
+                if str(error) != f"no such savepoint: {_MIGRATION_SAVEPOINT}":
+                    raise
+            else:
+                self.conn.execute(f"RELEASE {_MIGRATION_SAVEPOINT}")
+            raise
 
     def sweep_ttl(self) -> int:
         """Delete expired store items based on TTL.

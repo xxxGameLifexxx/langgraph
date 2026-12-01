@@ -23,6 +23,7 @@ from langgraph.store.base import (
 from langgraph.store.base.batch import AsyncBatchedBaseStore
 
 from langgraph.store.sqlite.base import (
+    _MIGRATION_SAVEPOINT,
     _PLACEHOLDER,
     NS_MATCH_FUNCTION,
     BaseSqliteStore,
@@ -30,6 +31,7 @@ from langgraph.store.sqlite.base import (
     _decode_ns_text,
     _ensure_index_config,
     _group_ops,
+    _migration_script,
     _namespace_match,
     _row_to_item,
     _row_to_search_item,
@@ -180,10 +182,7 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
 
             # Apply migrations
             for v, sql in enumerate(self.MIGRATIONS[version + 1 :], start=version + 1):
-                await self.conn.executescript(sql)
-                await self.conn.execute(
-                    "INSERT INTO store_migrations (v) VALUES (?)", (v,)
-                )
+                await self._apply_migration(sql, "store_migrations", v)
 
             # Apply vector migrations if index config is provided
             if self.index_config:
@@ -213,12 +212,33 @@ class AsyncSqliteStore(AsyncBatchedBaseStore, BaseSqliteStore):
                 for v, sql in enumerate(
                     self.VECTOR_MIGRATIONS[version + 1 :], start=version + 1
                 ):
-                    await self.conn.executescript(sql)
-                    await self.conn.execute(
-                        "INSERT INTO vector_migrations (v) VALUES (?)", (v,)
-                    )
+                    await self._apply_migration(sql, "vector_migrations", v)
 
             self.is_setup = True
+
+    async def _apply_migration(self, sql: str, table: str, version: int) -> None:
+        try:
+            await self.conn.executescript(_migration_script(sql, table, version))
+        except BaseException:
+            # The worker may still be executing the script after cancellation.
+            # Queue cleanup on that worker and finish it before releasing the lock.
+            rollback = asyncio.create_task(self._rollback_migration())
+            while not rollback.done():
+                try:
+                    await asyncio.shield(rollback)
+                except asyncio.CancelledError:
+                    continue
+            rollback.result()
+            raise
+
+    async def _rollback_migration(self) -> None:
+        try:
+            await self.conn.execute(f"ROLLBACK TO {_MIGRATION_SAVEPOINT}")
+        except aiosqlite.OperationalError as error:
+            if str(error) != f"no such savepoint: {_MIGRATION_SAVEPOINT}":
+                raise
+        else:
+            await self.conn.execute(f"RELEASE {_MIGRATION_SAVEPOINT}")
 
     @asynccontextmanager
     async def _cursor(
