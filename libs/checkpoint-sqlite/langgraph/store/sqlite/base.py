@@ -93,9 +93,11 @@ _MIGRATION_SAVEPOINT = "langgraph_store_migration"
 def _migration_script(sql: str, table: str, version: int) -> str:
     # Include the savepoint in the script because executescript can implicitly
     # commit a pending transaction before it runs the supplied statements.
+    # Terminate the migration on its own line in case it ends with a comment.
     return f"""
         SAVEPOINT {_MIGRATION_SAVEPOINT};
         {sql}
+        ;
         INSERT INTO {table} (v) VALUES ({version});
         RELEASE {_MIGRATION_SAVEPOINT};
         """

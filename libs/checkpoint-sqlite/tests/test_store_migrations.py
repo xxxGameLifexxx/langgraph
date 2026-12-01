@@ -36,6 +36,24 @@ def _clear_migration_failure(path: Path) -> None:
         conn.execute("DROP TRIGGER interrupt_migration")
 
 
+def test_store_migration_without_trailing_semicolon() -> None:
+    class IndexedSqliteStore(SqliteStore):
+        MIGRATIONS = [
+            *SqliteStore.MIGRATIONS,
+            "CREATE INDEX docs_by_update ON store(updated_at) -- custom index",
+        ]
+
+    with IndexedSqliteStore.from_conn_string(":memory:") as store:
+        store.setup()
+        assert store.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+            ("docs_by_update",),
+        ).fetchone() == ("docs_by_update",)
+        assert store.conn.execute("SELECT MAX(v) FROM store_migrations").fetchone() == (
+            len(IndexedSqliteStore.MIGRATIONS) - 1,
+        )
+
+
 def test_store_reopens_after_failed_migration(legacy_store: Path) -> None:
     with SqliteStore.from_conn_string(str(legacy_store)) as store:
         with pytest.raises(sqlite3.IntegrityError, match="migration interrupted"):
