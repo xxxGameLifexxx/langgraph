@@ -1844,7 +1844,7 @@ class AsyncThreadStream:
         if gate is None or gate.done():
             return
         if timeout is None:
-            await gate
+            await asyncio.shield(gate)
         else:
             await asyncio.wait_for(asyncio.shield(gate), timeout=timeout)
 
