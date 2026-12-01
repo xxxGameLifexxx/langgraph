@@ -514,3 +514,64 @@ class TestSubgraphNamespacePropagation:
         for ns, _ in events:
             assert ns  # non-empty
             assert ns[0].startswith("sub:")
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("use_async", [False, True], ids=["stream", "astream"])
+    async def test_tool_deltas_reach_both_parent_and_child_streams(
+        self, use_async: bool
+    ) -> None:
+        def progress(runtime: ToolRuntime) -> str:
+            """Report progress before returning the result."""
+            runtime.emit_output_delta("working")
+            return "done"
+
+        async def aprogress(runtime: ToolRuntime) -> str:
+            """Report progress before returning the result."""
+            return progress(runtime)
+
+        report = tool("progress")(aprogress if use_async else progress)
+        make_caller = _caller_async if use_async else _caller_sync
+        child = _build_graph(make_caller("progress", {}), [report])
+        child_events = []
+
+        def call_child(state: _State) -> dict:
+            child_events.extend(child.stream(state, stream_mode="tools", version="v2"))
+            return {}
+
+        async def acall_child(state: _State) -> dict:
+            async for part in child.astream(state, stream_mode="tools", version="v2"):
+                child_events.append(part)
+            return {}
+
+        parent = (
+            StateGraph(_State)
+            .add_node("sub", acall_child if use_async else call_child)
+            .add_edge(START, "sub")
+            .compile()
+        )
+        if use_async:
+            parent_events = [
+                part
+                async for part in parent.astream(
+                    {"messages": []}, stream_mode="tools", subgraphs=True, version="v2"
+                )
+            ]
+        else:
+            parent_events = await asyncio.to_thread(
+                lambda: list(
+                    parent.stream(
+                        {"messages": []},
+                        stream_mode="tools",
+                        subgraphs=True,
+                        version="v2",
+                    )
+                )
+            )
+
+        assert [part["data"]["event"] for part in parent_events] == [
+            "tool-started",
+            "tool-output-delta",
+            "tool-finished",
+        ]
+        assert parent_events[1]["data"]["delta"] == "working"
+        assert parent_events == child_events

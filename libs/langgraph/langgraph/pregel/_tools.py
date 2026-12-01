@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from typing import Any, TypeVar, cast
 from uuid import UUID
 
@@ -20,10 +21,46 @@ except ImportError:
 
 T = TypeVar("T")
 
-ToolCallWriter = Callable[[Any], None]
-"""A closure bound to a single tool call that emits `tool-output-delta` events."""
 
-_tool_call_writer: ContextVar[ToolCallWriter | None] = ContextVar(
+@dataclass(slots=True)
+class _ToolCallWriter:
+    """Emit deltas to every stream subscribed to a single callback run."""
+
+    run_id: UUID
+    namespace: tuple[str, ...]
+    tool_call_id: str
+    streams: list[Callable[[StreamChunk], None]]
+    token: Token[_ToolCallWriter | None] | None = None
+
+    def __call__(self, delta: Any) -> None:
+        for stream in self.streams:
+            stream(
+                (
+                    self.namespace,
+                    "tools",
+                    {
+                        "event": "tool-output-delta",
+                        "tool_call_id": self.tool_call_id,
+                        "delta": delta,
+                    },
+                )
+            )
+
+    def release(self, stream: Callable[[StreamChunk], None]) -> None:
+        self.streams.remove(stream)
+        if self.streams or self.token is None:
+            return
+        token = self.token
+        self.token = None
+        # The final subscriber restores the previous tool's writer. An end
+        # callback can run in another context, where this token is invalid.
+        try:
+            _tool_call_writer.reset(token)
+        except ValueError:
+            pass
+
+
+_tool_call_writer: ContextVar[_ToolCallWriter | None] = ContextVar(
     "langgraph_tool_call_writer", default=None
 )
 """ContextVar holding the writer for the currently-executing tool call.
@@ -40,8 +77,8 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
     stream mode. Emits `tool-started` / `tool-output-delta` /
     `tool-finished` / `tool-error` payloads keyed by `tool_call_id`.
 
-    While a tool is executing, this handler sets `_tool_call_writer` to a
-    closure bound to that call's namespace and `tool_call_id`.
+    While a tool is executing, its handlers share a `_tool_call_writer`
+    bound to the callback run's namespace and `tool_call_id`.
     `ToolRuntime.emit_output_delta` reads that ContextVar so tool bodies
     can stream partial output without threading the writer through their
     own signature.
@@ -78,12 +115,10 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         self.stream = stream
         self.subgraphs = subgraphs
         self.parent_ns = parent_ns
-        # run_id → (namespace, tool_call_id, ContextVar token)
+        # run_id → (namespace, tool_call_id, shared writer)
         # `on_tool_end` does not receive `tool_call_id` in kwargs, so
         # we correlate by `run_id` which is present on every callback.
-        self._run_to_call: dict[
-            UUID, tuple[tuple[str, ...], str, Token[ToolCallWriter | None]]
-        ] = {}
+        self._run_to_call: dict[UUID, tuple[tuple[str, ...], str, _ToolCallWriter]] = {}
 
     def _ns_for_emit(
         self,
@@ -135,21 +170,13 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
             or ""
         )
 
-        def writer(delta: Any) -> None:
-            self.stream(
-                (
-                    ns,
-                    "tools",
-                    {
-                        "event": "tool-output-delta",
-                        "tool_call_id": tool_call_id,
-                        "delta": delta,
-                    },
-                )
-            )
-
-        token = _tool_call_writer.set(writer)
-        self._run_to_call[run_id] = (ns, tool_call_id, token)
+        writer = _tool_call_writer.get()
+        if writer is None or writer.run_id != run_id:
+            writer = _ToolCallWriter(run_id, ns, tool_call_id, [self.stream])
+            writer.token = _tool_call_writer.set(writer)
+        else:
+            writer.streams.append(self.stream)
+        self._run_to_call[run_id] = (ns, tool_call_id, writer)
 
         payload: dict[str, Any] = {
             "event": "tool-started",
@@ -164,8 +191,8 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         info = self._run_to_call.pop(run_id, None)
         if info is None:
             return
-        ns, tool_call_id, token = info
-        self._reset_writer(token)
+        ns, tool_call_id, writer = info
+        writer.release(self.stream)
         self.stream(
             (
                 ns,
@@ -182,8 +209,8 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
         info = self._run_to_call.pop(run_id, None)
         if info is None:
             return
-        ns, tool_call_id, token = info
-        self._reset_writer(token)
+        ns, tool_call_id, writer = info
+        writer.release(self.stream)
         # An interrupted or drained tool is paused, not failed: it runs again
         # on resume and reports its start and end then.
         if isinstance(error, (GraphInterrupt, GraphDrained)):
@@ -209,17 +236,6 @@ class StreamToolCallHandler(BaseCallbackHandler, _StreamingCallbackHandler):
     def tap_output_iter(self, run_id: UUID, output: Iterator[T]) -> Iterator[T]:
         """Pass-through — sync counterpart to `tap_output_aiter`."""
         return output
-
-    @staticmethod
-    def _reset_writer(token: Token[ToolCallWriter | None]) -> None:
-        # Token is invalid if `on_tool_end` runs in a different context
-        # than `on_tool_start` (e.g. langchain may hand off to a thread
-        # worker without copying the context). Swallow that case; the
-        # ContextVar lifetime is bounded by the enclosing task anyway.
-        try:
-            _tool_call_writer.reset(token)
-        except ValueError:
-            pass
 
     # ------------------------------------------------------------------
     # Sync callbacks
