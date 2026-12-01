@@ -22,6 +22,7 @@ from typing import (
     TypeGuard,
     TypeVar,
     cast,
+    get_type_hints,
 )
 from uuid import UUID, uuid4
 
@@ -33,9 +34,11 @@ from pydantic import BaseModel
 
 from langgraph._internal._config import filter_to_user_tags
 from langgraph._internal._constants import NS_SEP, OVERWRITE, PUSH, ROOT
+from langgraph._internal._fields import get_cached_annotated_keys
 from langgraph.channels.base import BaseChannel
 from langgraph.channels.binop import BinaryOperatorAggregate, _get_overwrite
 from langgraph.channels.delta import DeltaChannel
+from langgraph.channels.ephemeral_value import EphemeralValue
 from langgraph.constants import START, TAG_HIDDEN, TAG_NOSTREAM
 from langgraph.pregel.protocol import StreamChunk
 from langgraph.types import Command, Overwrite
@@ -1039,12 +1042,26 @@ def _input_with_message_ids(
     run_id: UUID | None,
     saved: Mapping[str, BaseChannel],
 ) -> object:
-    if ROOT in channels:
+    # The full channel map includes fields that the START writer drops.
+    start = channels.get(START)
+    input_fields = None
+    if isinstance(start, EphemeralValue):
+        schema = start.UpdateType
+        if hasattr(schema, "__annotations__"):
+            keys = (
+                get_cached_annotated_keys(schema)
+                if isinstance(schema, type)
+                else get_type_hints(schema, include_extras=True)
+            )
+            input_fields = set(keys) - {"__slots__"}
+    if input_fields == {ROOT} or (input_fields is None and ROOT in channels):
         return _channel_value_with_message_ids(
-            channels[ROOT], value, run_id, ROOT, saved
+            channels.get(ROOT), value, run_id, ROOT, saved
         )
     changed = {}
     for name, old in _state_items(value):
+        if input_fields is not None and name not in input_fields:
+            continue
         new = _channel_value_with_message_ids(
             channels.get(name), old, run_id, name, saved
         )

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import Annotated, Any, TypeVar
 
 import pytest
 from langchain_core.messages import (
@@ -583,6 +583,82 @@ def test_a_dict_input_keeps_its_keys_and_their_order() -> None:
     assert saved["__start__"]["topic"] == "x" and saved["__start__"]["other"] == 1
     assert message == {"role": "user", "content": "hello", "id": message["id"]}
     assert message["id"]
+
+
+@pytest.mark.parametrize(
+    "ignored",
+    [
+        pytest.param(HumanMessage("ignored", id=None), id="message"),
+        pytest.param({"role": "tool", "content": "ignored"}, id="tool-dict"),
+    ],
+)
+def test_input_message_ids_respect_the_input_schema(ignored: Any) -> None:
+    class Request(TypedDict):
+        messages: Annotated[list, add_messages]
+
+    class State(Request):
+        internal_messages: Annotated[list, DeltaChannel(_messages_delta_reducer)]
+
+    saver = InMemorySaver()
+    graph = (
+        StateGraph(State, input_schema=Request)
+        .add_node("agent", lambda state: {})
+        .add_edge(START, "agent")
+        .compile(checkpointer=saver)
+    )
+    config = {"configurable": {"thread_id": "restricted-input"}}
+    original_id = _id(ignored)
+    result = graph.invoke(
+        {
+            "messages": [{"role": "user", "content": "hello"}],
+            "internal_messages": [ignored],
+        },
+        config,
+    )
+
+    (message,) = result["messages"]
+    saved_input = list(saver.list(config))[-1].checkpoint["channel_values"][START]
+    (saved_message,) = saved_input["messages"]
+    assert message.id and message.id == saved_message["id"]
+    assert not result.get("internal_messages")
+    assert _id(ignored) == original_id
+    assert _id(saved_input["internal_messages"][0]) == original_id
+
+
+@pytest.mark.parametrize(
+    "include_excluded", [False, True], ids=["accepted", "excluded"]
+)
+def test_input_message_ids_respect_a_parameterized_schema(
+    include_excluded: bool,
+) -> None:
+    V = TypeVar("V")
+
+    class Request(dict[str, V]):
+        # The compiler accepts the alias when its annotations are evaluated.
+        __annotations__ = {"messages": Annotated[list, add_messages]}
+
+    class State(TypedDict):
+        messages: Annotated[list, add_messages]
+        internal_messages: Annotated[list, DeltaChannel(_messages_delta_reducer)]
+
+    saver = InMemorySaver()
+    graph = (
+        StateGraph(State, input_schema=Request[str])
+        .add_node("agent", lambda state: {})
+        .add_edge(START, "agent")
+        .compile(checkpointer=saver)
+    )
+    config = {"configurable": {"thread_id": "parameterized-input"}}
+    payload = {"messages": [{"role": "user", "content": "hello"}]}
+    if include_excluded:
+        payload["internal_messages"] = [{"role": "tool", "content": "ignored"}]
+    result = graph.invoke(payload, config)
+
+    (message,) = result["messages"]
+    saved_input = list(saver.list(config))[-1].checkpoint["channel_values"][START]
+    (saved_message,) = saved_input["messages"]
+    assert message.id and message.id == saved_message["id"]
+    assert not result.get("internal_messages")
 
 
 @pytest.mark.parametrize(
