@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
+from typing import Any, cast
+
 import httpx
+import orjson
 import pytest
 from langchain_core.language_models.chat_model_stream import AsyncChatModelStream
 from langchain_core.messages import AIMessage
 
 from langgraph_sdk._async.http import HttpClient
+from langgraph_sdk._async.stream import ScopedStreamHandle
 from langgraph_sdk._async.threads import ThreadsClient
+from langgraph_sdk.client import LangGraphClient
 from streaming._events import (
     lifecycle_completed_event,
     lifecycle_started_event,
@@ -17,8 +25,182 @@ from streaming._events import (
     message_start_event,
     message_text_delta_event,
     message_text_finish_event,
+    tasks_start_event,
 )
 from streaming._fake_server import FakeServer
+
+
+class _MessageFrames(httpx.AsyncByteStream):
+    def __init__(
+        self, frames: list[tuple[dict[str, Any], asyncio.Event | None]]
+    ) -> None:
+        self.frames = frames
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for event, gate in self.frames:
+            if gate is not None:
+                await gate.wait()
+            yield b"event: message\ndata: " + orjson.dumps(event) + b"\n\n"
+
+
+class _GatedMessageServer(FakeServer):
+    def __init__(self) -> None:
+        super().__init__()
+        self.send_delta = asyncio.Event()
+        self.finish_message = asyncio.Event()
+
+    async def _handle_request(self, request: httpx.Request) -> httpx.Response:
+        if not request.url.path.endswith("/stream/events"):
+            return await super()._handle_request(request)
+        frames: list[tuple[dict[str, Any], asyncio.Event | None]] = [
+            (lifecycle_completed_event(seq=5), self.finish_message)
+        ]
+        if "messages" in orjson.loads(request.content)["channels"]:
+            frames = [
+                (message_start_event(seq=1), None),
+                (message_text_delta_event(seq=2, text="hello"), self.send_delta),
+                (message_text_finish_event(seq=3, text="hello"), self.finish_message),
+                (message_finish_event(seq=4), None),
+            ]
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_MessageFrames(frames),
+        )
+
+
+async def test_messages_can_read_live_text_and_output_inside_outer_iteration():
+    fake = _GatedMessageServer()
+    async with (
+        httpx.AsyncClient(transport=fake.transport, base_url="http://test") as raw,
+        LangGraphClient(raw).threads.stream(assistant_id="agent") as thread,
+    ):
+        await thread.run.start(input={})
+        messages = cast(
+            "AsyncGenerator[AsyncChatModelStream, None]", aiter(thread.messages)
+        )
+        async with aclosing(messages):
+            message = await asyncio.wait_for(anext(messages), timeout=1)
+            assert not message.output.done
+            fake.send_delta.set()
+            assert (
+                await asyncio.wait_for(anext(aiter(message.text)), timeout=1) == "hello"
+            )
+            assert not message.output.done
+            fake.finish_message.set()
+            assert await asyncio.wait_for(message.text, timeout=1) == "hello"
+            assert (await asyncio.wait_for(message.output, timeout=1)).text == "hello"
+            assert await asyncio.wait_for(anext(messages, None), timeout=1) is None
+
+
+@pytest.mark.parametrize("close_thread", [False, True], ids=["iterator", "thread"])
+async def test_closing_messages_releases_a_suspended_projection(close_thread: bool):
+    fake = _GatedMessageServer()
+    async with (
+        httpx.AsyncClient(transport=fake.transport, base_url="http://test") as raw,
+        LangGraphClient(raw).threads.stream(assistant_id="agent") as thread,
+    ):
+        await thread.run.start(input={})
+        messages = cast(
+            "AsyncGenerator[AsyncChatModelStream, None]", aiter(thread.messages)
+        )
+        async with aclosing(messages):
+            message = await asyncio.wait_for(anext(messages), timeout=1)
+            close = thread.close if close_thread else messages.aclose
+            await asyncio.wait_for(close(), timeout=1)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(message.output, timeout=1)
+            assert not thread._subscriptions
+            assert await asyncio.wait_for(anext(messages, None), timeout=1) is None
+
+
+async def test_thread_close_preserves_completed_message_output():
+    fake = FakeServer()
+    fake.script(
+        [
+            message_start_event(seq=1, message_id="completed"),
+            message_text_delta_event(seq=2, text="hello", message_id="completed"),
+            message_finish_event(seq=3, message_id="completed"),
+            message_start_event(seq=4, message_id="next"),
+            lifecycle_completed_event(seq=5),
+        ]
+    )
+    async with (
+        httpx.AsyncClient(transport=fake.transport, base_url="http://test") as raw,
+        LangGraphClient(raw).threads.stream(assistant_id="agent") as thread,
+    ):
+        await thread.run.start(input={})
+        messages = cast(
+            "AsyncGenerator[AsyncChatModelStream, None]", aiter(thread.messages)
+        )
+        async with aclosing(messages):
+            completed = await asyncio.wait_for(anext(messages), timeout=1)
+            assert (
+                await asyncio.wait_for(anext(messages), timeout=1)
+            ).message_id == "next"
+            assert completed.output.done
+            await asyncio.wait_for(thread.close(), timeout=1)
+            assert (await asyncio.wait_for(completed.output, timeout=1)).text == "hello"
+
+
+async def test_messages_stream_end_fails_unfinished_output():
+    fake = FakeServer()
+    fake.script(
+        [
+            message_start_event(seq=1, message_id="completed"),
+            message_text_delta_event(seq=2, text="hello", message_id="completed"),
+            message_finish_event(seq=3, message_id="completed"),
+            message_start_event(seq=4, message_id="unfinished"),
+            lifecycle_completed_event(seq=5),
+        ]
+    )
+    async with (
+        httpx.AsyncClient(transport=fake.transport, base_url="http://test") as raw,
+        LangGraphClient(raw).threads.stream(assistant_id="agent") as thread,
+    ):
+        await thread.run.start(input={})
+        completed, unfinished = [message async for message in thread.messages]
+        assert await asyncio.wait_for(completed.text, timeout=1) == "hello"
+        with pytest.raises(RuntimeError, match="closed before terminal message event"):
+            await asyncio.wait_for(unfinished.output, timeout=1)
+
+
+async def test_messages_started_first_do_not_wait_for_subgraphs_to_advance():
+    fake = FakeServer()
+    fake.script(
+        [
+            tasks_start_event(seq=1, namespace=["worker:abc"], task_id="t-child"),
+            message_start_event(seq=2, message_id="root"),
+            message_text_delta_event(seq=3, text="hello"),
+            message_text_finish_event(seq=4, text="hello"),
+            message_finish_event(seq=5),
+            lifecycle_completed_event(seq=6),
+        ]
+    )
+    async with (
+        httpx.AsyncClient(transport=fake.transport, base_url="http://test") as raw,
+        LangGraphClient(raw).threads.stream(assistant_id="agent") as thread,
+    ):
+        await thread.run.start(input={})
+        messages = cast(
+            "AsyncGenerator[AsyncChatModelStream, None]", aiter(thread.messages)
+        )
+        children = cast(
+            "AsyncGenerator[ScopedStreamHandle, None]", aiter(thread.subgraphs)
+        )
+        async with aclosing(messages), aclosing(children):
+            root_read = asyncio.create_task(anext(messages))
+            child_read = asyncio.create_task(anext(children))
+            try:
+                child = await asyncio.wait_for(child_read, timeout=1)
+                assert child.path == ("worker:abc",)
+                # The subgraphs cursor stays suspended at its first handle.
+                root = await asyncio.wait_for(root_read, timeout=1)
+                assert root.message_id == "root"
+            finally:
+                root_read.cancel()
+                child_read.cancel()
+                await asyncio.gather(root_read, child_read, return_exceptions=True)
 
 
 async def test_messages_subscribes_to_messages_channel():

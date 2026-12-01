@@ -285,7 +285,7 @@ async def test_tool_calls_explicit_aclose_does_not_block_1s():
         start = time.monotonic()
         await calls.aclose()
         elapsed = time.monotonic() - start
-        assert not thread._tool_call_tasks
+        assert not thread._projection_tasks
         assert not thread._subscriptions
         with pytest.raises(RuntimeError, match="closed before terminal tool event"):
             await asyncio.wait_for(call.output, timeout=1)
@@ -307,7 +307,7 @@ async def test_thread_close_releases_suspended_tool_projection():
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(call.output, timeout=1)
             assert await asyncio.wait_for(anext(calls, None), timeout=1) is None
-            assert not thread._tool_call_tasks
+            assert not thread._projection_tasks
             assert not thread._subscriptions
 
 

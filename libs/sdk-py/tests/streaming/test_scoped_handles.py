@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import MagicMock
 
 import httpx
@@ -274,11 +275,13 @@ async def test_root_and_child_projections_do_not_cross_talk():
         async with threads.stream(thread_id="t-1", assistant_id="agent") as thread:
             await thread.run.start(input={})
             [handle] = [h async for h in thread.subgraphs]
-            root_messages = [message async for message in thread.messages]
+            root_messages = []
+            async for message in thread.messages:
+                text = await asyncio.wait_for(message.text, timeout=1)
+                root_messages.append((message.message_id, text))
             child_messages = [message async for message in handle.messages]
 
-    assert [message.message_id for message in root_messages] == ["root-msg"]
-    assert [await message.text for message in root_messages] == ["root"]
+    assert root_messages == [("root-msg", "root")]
     assert [message.message_id for message in child_messages] == ["child-msg"]
     assert [await message.text for message in child_messages] == ["child"]
 

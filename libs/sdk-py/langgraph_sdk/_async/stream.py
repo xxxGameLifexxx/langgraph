@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncGenerator, AsyncIterator, Generator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Generator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict, cast
 
@@ -387,7 +387,7 @@ class _ValuesProjection:
 
 
 class _MessagesProjection:
-    """Typed projection for root-scope `thread.messages`.
+    """Yield root messages while decoding their content independently.
 
     Iterating yields one `AsyncChatModelStream` per message-start event.
     Each iterator owns its own `messages` subscription and routes events
@@ -406,93 +406,144 @@ class _MessagesProjection:
     async def _messages_iter(self) -> AsyncGenerator[AsyncChatModelStream, None]:
         if self._thread._transport is None:
             raise RuntimeError("AsyncThreadStream not entered — use `async with`.")
-        # If the subgraphs projection already ran (and consumed messages events
-        # from the shared SSE), drain its root inbox rather than opening a new
-        # subscription. Dedup prevents the SSE from replaying those events.
-        root_inbox = self._thread._root_messages_inbox if not self._namespace else None
-        if root_inbox is not None:
-            async for stream in self._drain_inbox(root_inbox):
-                yield stream
+        if self._thread._closed:
             return
-        params = _exact_namespace_params(["messages"], self._namespace)
-        sub = self._thread._register_subscription(params)
-        decoder = MessagesDecoder(
-            namespace=self._namespace,
-            stream_factory=lambda *, namespace, node, message_id: AsyncChatModelStream(
-                namespace=namespace, node=node, message_id=message_id
-            ),
+        # An existing inbox may hold events the SSE will not replay. Choose the
+        # source before scheduling the decoder so a later subgraphs reader
+        # cannot redirect this iterator to an inbox it has yet to populate.
+        root_inbox = self._thread._root_messages_inbox if not self._namespace else None
+        messages: asyncio.Queue[AsyncChatModelStream] = asyncio.Queue(
+            maxsize=self._thread._max_queue_size
         )
-        registered: list[AsyncChatModelStream] = []
-        try:
-            await self._thread._reconcile_stream(params)
-            self._thread._ensure_fanout_running()
-            while True:
-                item = await sub.queue.get()
-                if item is None:
+        changed = asyncio.Event()
+        registered: set[AsyncChatModelStream] = set()
+
+        def publish(stream: AsyncChatModelStream) -> None:
+            # A full handoff must not block decoding for a message the caller
+            # has already received and is awaiting.
+            messages.put_nowait(stream)
+            self._thread._register_active_message_stream(stream)
+            registered.add(stream)
+            changed.set()
+
+        def retire(stream: AsyncChatModelStream) -> None:
+            self._thread._unregister_active_message_stream(stream)
+            registered.discard(stream)
+
+        async def decode() -> None:
+            failure: BaseException | None = None
+            try:
+                if root_inbox is not None:
+                    await self._drain_inbox(root_inbox, publish, retire)
                     return
-                for stream in decoder.feed(item):
-                    self._thread._register_active_message_stream(stream)
-                    registered.append(stream)
-                    yield stream
+                params = _exact_namespace_params(["messages"], self._namespace)
+                decoder = MessagesDecoder(
+                    namespace=self._namespace, stream_factory=AsyncChatModelStream
+                )
+                async with contextlib.aclosing(
+                    self._thread._subscription_iter(params)
+                ) as events:
+                    async for item in events:
+                        for stream in decoder.feed(item):
+                            publish(stream)
+            except BaseException as exc:
+                failure = exc
+                raise
+            finally:
+                error = failure
+                if error is None:
+                    run_done = self._thread._run_done
+                    if (
+                        run_done is not None
+                        and run_done.done()
+                        and not run_done.cancelled()
+                    ):
+                        error = run_done.result().error
+                    if error is None:
+                        error = RuntimeError(
+                            "Message stream closed before terminal message event."
+                        )
+                cleanup_error: Exception | None = None
+                for stream in registered:
+                    self._thread._unregister_active_message_stream(stream)
+                    if stream.output.done:
+                        continue
+                    try:
+                        stream.fail(error)
+                    except Exception as exc:
+                        cleanup_error = cleanup_error or exc
+                if failure is None and cleanup_error is not None:
+                    raise cleanup_error
+
+        def decode_done(task: asyncio.Task[None]) -> None:
+            self._thread._projection_tasks.discard(task)
+            if not task.cancelled():
+                task.exception()
+            changed.set()
+
+        task = asyncio.create_task(decode())
+        self._thread._projection_tasks.add(task)
+        task.add_done_callback(decode_done)
+        try:
+            while True:
+                await changed.wait()
+                while not messages.empty():
+                    yield messages.get_nowait()
+                if task.done():
+                    if not task.cancelled() or not self._thread._closed:
+                        task.result()
+                    return
+                changed.clear()
         finally:
-            for stream in registered:
-                self._thread._unregister_active_message_stream(stream)
-            self._thread._unregister_subscription(sub.id)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _drain_inbox(
-        self, inbox: asyncio.Queue[Event | None]
-    ) -> AsyncGenerator[AsyncChatModelStream, None]:
-        """Drain a pre-filled inbox of messages events, yielding one stream per message."""
-        from langchain_core.language_models.chat_model_stream import (
-            AsyncChatModelStream,
-        )
-
+        self,
+        inbox: asyncio.Queue[Event | None],
+        publish: Callable[[AsyncChatModelStream], None],
+        retire: Callable[[AsyncChatModelStream], None],
+    ) -> None:
+        """Dispatch messages that the subgraphs projection routed to the root inbox."""
         active: dict[str, AsyncChatModelStream] = {}
-        try:
-            while True:
-                item = await inbox.get()
-                if item is None:
-                    return
-                params_field = item.get("params") or {}
-                data = (
-                    params_field.get("data") if isinstance(params_field, dict) else None
+        while True:
+            item = await inbox.get()
+            if item is None:
+                return
+            params_field = item.get("params") or {}
+            data = params_field.get("data") if isinstance(params_field, dict) else None
+            if not isinstance(data, dict):
+                continue
+            event_type = data.get("event")
+            if event_type == "message-start":
+                message_id = _message_event_id(data)
+                key = _message_route_key(data, fallback=message_id)
+                metadata = (
+                    data.get("metadata")
+                    if isinstance(data.get("metadata"), dict)
+                    else {}
                 )
-                if not isinstance(data, dict):
+                stream = AsyncChatModelStream(
+                    namespace=list(self._namespace),
+                    node=metadata.get("langgraph_node") if metadata else None,
+                    message_id=message_id,
+                )
+                active[key] = stream
+                stream.dispatch(data)
+                publish(stream)
+            else:
+                key = _message_route_key(data)
+                stream = active.get(key)
+                if stream is None and len(active) == 1:
+                    stream = next(iter(active.values()))
+                if stream is None:
                     continue
-                event_type = data.get("event")
-                if event_type == "message-start":
-                    message_id = _message_event_id(data)
-                    key = _message_route_key(data, fallback=message_id)
-                    metadata = (
-                        data.get("metadata")
-                        if isinstance(data.get("metadata"), dict)
-                        else {}
-                    )
-                    stream = AsyncChatModelStream(
-                        namespace=list(self._namespace),
-                        node=metadata.get("langgraph_node") if metadata else None,
-                        message_id=message_id,
-                    )
-                    active[key] = stream
-                    self._thread._register_active_message_stream(stream)
-                    stream.dispatch(data)
-                    yield stream
-                else:
-                    key = _message_route_key(data)
-                    stream = active.get(key)
-                    if stream is None and len(active) == 1:
-                        stream = next(iter(active.values()))
-                    if stream is None:
-                        continue
-                    stream.dispatch(data)
-                    if event_type in ("message-finish", "error"):
-                        self._thread._unregister_active_message_stream(stream)
-                        for route_key, candidate in list(active.items()):
-                            if candidate is stream:
-                                del active[route_key]
-        finally:
-            for stream in active.values():
-                self._thread._unregister_active_message_stream(stream)
+                stream.dispatch(data)
+                if event_type in ("message-finish", "error"):
+                    retire(stream)
+                    for route_key, candidate in list(active.items()):
+                        if candidate is stream:
+                            del active[route_key]
 
 
 def _message_event_id(data: dict[str, Any]) -> str | None:
@@ -1132,13 +1183,13 @@ class _ToolCallsProjection:
                     raise cleanup_error
 
         def decode_done(task: asyncio.Task[None]) -> None:
-            self._thread._tool_call_tasks.discard(task)
+            self._thread._projection_tasks.discard(task)
             if not task.cancelled():
                 task.exception()
             changed.set()
 
         task = asyncio.create_task(decode())
-        self._thread._tool_call_tasks.add(task)
+        self._thread._projection_tasks.add(task)
         task.add_done_callback(decode_done)
         try:
             while True:
@@ -1284,7 +1335,7 @@ class AsyncThreadStream:
         self._cursor: int | None = None
         self._active_message_streams: set[AsyncChatModelStream] = set()
         self._active_tool_calls: set[ToolCallHandle] = set()
-        self._tool_call_tasks: set[asyncio.Task[None]] = set()
+        self._projection_tasks: set[asyncio.Task[None]] = set()
         # Root-scope inbox: populated by `_SubgraphsProjection` when it consumes
         # messages events at namespace `[]` so that `thread.messages` can drain
         # them even after the shared SSE has ended (dedup prevents replay).
@@ -1367,11 +1418,11 @@ class AsyncThreadStream:
         run_done = self._run_done
         if run_done is not None and not run_done.done():
             run_done.cancel()
-        tool_call_tasks = list(self._tool_call_tasks)
-        for task in tool_call_tasks:
+        projection_tasks = list(self._projection_tasks)
+        for task in projection_tasks:
             task.cancel()
-        if tool_call_tasks:
-            await asyncio.gather(*tool_call_tasks, return_exceptions=True)
+        if projection_tasks:
+            await asyncio.gather(*projection_tasks, return_exceptions=True)
         if self._lifecycle_watcher_task is not None:
             self._lifecycle_watcher_task.cancel()
             with contextlib.suppress(Exception, asyncio.CancelledError):
@@ -1422,7 +1473,8 @@ class AsyncThreadStream:
 
     def _fail_active_message_streams(self, err: BaseException) -> None:
         for stream in list(self._active_message_streams):
-            stream.fail(err)
+            if not stream.output.done:
+                stream.fail(err)
         self._active_message_streams.clear()
 
     def _register_active_tool_call(self, handle: ToolCallHandle) -> None:
