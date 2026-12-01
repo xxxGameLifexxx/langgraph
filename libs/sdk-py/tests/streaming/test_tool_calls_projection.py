@@ -289,6 +289,7 @@ async def test_tool_calls_explicit_aclose_does_not_block_1s():
         assert not thread._subscriptions
         with pytest.raises(RuntimeError, match="closed before terminal tool event"):
             await asyncio.wait_for(call.output, timeout=1)
+        assert await asyncio.wait_for(anext(calls, None), timeout=1) is None
     assert elapsed < 0.5, f"tool_calls aclose() took {elapsed:.3f}s (expected <0.5s)"
 
 

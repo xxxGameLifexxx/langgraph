@@ -1152,8 +1152,9 @@ class _ToolCallsProjection:
                 changed.clear()
         finally:
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+            # Awaiting a cancelled task directly can leave this generator
+            # marked as running after aclose() on Python 3.12.
+            await asyncio.gather(task, return_exceptions=True)
             while not handles.empty():
                 output = handles.get_nowait().output
                 if output.done() and not output.cancelled():
