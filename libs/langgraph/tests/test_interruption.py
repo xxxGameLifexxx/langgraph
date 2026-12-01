@@ -1,16 +1,19 @@
 import asyncio
 import operator
+import sys
 from dataclasses import dataclass
+from functools import partial
 from typing import Annotated, Any
 
 import pytest
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import BaseModel, ValidationError
 from typing_extensions import TypedDict
 
 from langgraph.errors import is_invalid_resume
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, Durability, Interrupt, interrupt
+from langgraph.types import Command, Durability, Interrupt, RetryPolicy, interrupt
 from tests.any_str import AnyStr
 
 pytestmark = pytest.mark.anyio
@@ -219,6 +222,62 @@ def test_is_invalid_resume_ignores_other_errors() -> None:
         Decision.model_validate({"approved": "nope"})
     assert not is_invalid_resume(exc_info.value)
     assert not is_invalid_resume(ValueError("nope"))
+
+
+@pytest.mark.parametrize(
+    "use_async",
+    [
+        pytest.param(False, id="invoke"),
+        pytest.param(
+            True,
+            id="ainvoke",
+            marks=pytest.mark.skipif(
+                sys.version_info < (3, 11),
+                reason="Python 3.11+ is required for async contextvars support",
+            ),
+        ),
+    ],
+)
+async def test_invalid_resume_bypasses_node_retry(use_async: bool) -> None:
+    class State(TypedDict):
+        answer: str
+
+    attempts = 0
+
+    def ask(state: State) -> State:
+        nonlocal attempts
+        attempts += 1
+        decision = interrupt("approve?", response_schema=Decision)
+        return {"answer": "approved" if decision.approved else "rejected"}
+
+    graph = (
+        StateGraph(State)
+        .add_node(
+            "ask",
+            ask,
+            retry_policy=RetryPolicy(
+                max_attempts=2, initial_interval=0, jitter=False, retry_on=Exception
+            ),
+        )
+        .add_edge(START, "ask")
+        .compile(checkpointer=InMemorySaver())
+    )
+    invoke = graph.ainvoke if use_async else partial(asyncio.to_thread, graph.invoke)
+    get_state = (
+        graph.aget_state if use_async else partial(asyncio.to_thread, graph.get_state)
+    )
+    config = {"configurable": {"thread_id": "1"}}
+    [pending] = (await invoke({"answer": "pending"}, config))["__interrupt__"]
+
+    with pytest.raises(ValidationError, match="approved") as exc_info:
+        await invoke(Command(resume={"approved": "invalid"}), config)
+
+    assert is_invalid_resume(exc_info.value)
+    assert attempts == 2
+    assert (await get_state(config)).interrupts == (pending,)
+    assert await invoke(Command(resume={"approved": True}), config) == {
+        "answer": "approved"
+    }
 
 
 @pytest.mark.parametrize("resume_style", ["null", "id_map"])

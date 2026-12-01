@@ -43,6 +43,7 @@ from langgraph.errors import (
     NodeCancelledError,
     NodeTimeoutError,
     ParentCommand,
+    is_invalid_resume,
 )
 from langgraph.pregel._algo import LazyAtomicCounter
 from langgraph.pregel.protocol import StreamProtocol
@@ -847,6 +848,8 @@ def _return_value(task: PregelExecutableTask) -> Any:
 
 def _should_retry_on(retry_policy: RetryPolicy, exc: Exception) -> bool:
     """Check if the given exception should be retried based on the retry policy."""
+    if is_invalid_resume(exc):
+        return False
     if isinstance(retry_policy.retry_on, Sequence):
         return isinstance(exc, tuple(retry_policy.retry_on))
     elif isinstance(retry_policy.retry_on, type) and issubclass(
