@@ -239,9 +239,7 @@ class RunModule:
                 multiple interrupts are outstanding; or the explicit
                 `interrupt_id` doesn't match any outstanding interrupt.
         """
-        # Why: take the `interrupts` snapshot AND dispatch the command under
-        # `_interrupts_lock`, so the lifecycle watcher's terminal-clear path
-        # cannot wipe `interrupts` between the snapshot and the wire send.
+        # Keep lifecycle updates ordered around the command and its acknowledgement.
         async with self._owner._interrupts_lock:
             outstanding = list(self._owner.interrupts)
             if interrupt_id is None:
@@ -275,7 +273,15 @@ class RunModule:
                 "namespace": match["namespace"],
                 "response": response,
             }
-            return await self._owner._send_command("input.respond", params)
+            result = await self._owner._send_command("input.respond", params)
+            self._owner.interrupts[:] = [
+                entry
+                for entry in self._owner.interrupts
+                if entry["interrupt_id"] != match["interrupt_id"]
+            ]
+            # Execution resumes even when other interrupt IDs remain pending.
+            self._owner.interrupted = False
+            return result
 
 
 async def _close_after(handle: EventStreamHandle, *, delay: float = 0.0) -> None:
@@ -1205,10 +1211,7 @@ class AsyncThreadStream:
         self._fanout_task: asyncio.Task[None] | None = None
         self.interrupted: bool = False
         self.interrupts: list[InterruptPayload] = []
-        # Why: serialize the `interrupts` snapshot in `run.respond` with the
-        # terminal-clear path in `_apply_lifecycle_event`, so a respond() in
-        # flight cannot send a stale `interrupt_id` after the lifecycle watcher
-        # observes a `completed`/`errored` event.
+        # Serialize response acknowledgement with new requests and terminal clear.
         self._interrupts_lock = asyncio.Lock()
         self._lifecycle_watcher_task: asyncio.Task[None] | None = None
         self._lifecycle_watcher_rejected = False

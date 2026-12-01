@@ -263,37 +263,46 @@ class SyncRunModule:
                 multiple interrupts are outstanding; or the explicit `interrupt_id`
                 doesn't match any outstanding interrupt.
         """
-        outstanding = self._owner.interrupts
-        if interrupt_id is None:
-            if len(outstanding) == 0:
-                raise RuntimeError(
-                    "thread.run.respond: no outstanding interrupt. Provide an "
-                    "explicit `interrupt_id` or wait for `thread.interrupted`."
+        with self._owner._interrupts_lock:
+            outstanding = self._owner.interrupts
+            if interrupt_id is None:
+                if len(outstanding) == 0:
+                    raise RuntimeError(
+                        "thread.run.respond: no outstanding interrupt. Provide an "
+                        "explicit `interrupt_id` or wait for `thread.interrupted`."
+                    )
+                if len(outstanding) > 1:
+                    ids = [p["interrupt_id"] for p in outstanding]
+                    raise RuntimeError(
+                        f"thread.run.respond: ambiguous — {len(outstanding)} "
+                        f"outstanding interrupts ({ids!r}). Provide an explicit "
+                        "`interrupt_id`."
+                    )
+                match = outstanding[0]
+            else:
+                match = next(
+                    (p for p in outstanding if p["interrupt_id"] == interrupt_id),
+                    None,
                 )
-            if len(outstanding) > 1:
-                ids = [p["interrupt_id"] for p in outstanding]
-                raise RuntimeError(
-                    f"thread.run.respond: ambiguous — {len(outstanding)} "
-                    f"outstanding interrupts ({ids!r}). Provide an explicit "
-                    "`interrupt_id`."
-                )
-            match = outstanding[0]
-        else:
-            match = next(
-                (p for p in outstanding if p["interrupt_id"] == interrupt_id),
-                None,
-            )
-            if match is None:
-                raise RuntimeError(
-                    f"thread.run.respond: interrupt_id {interrupt_id!r} does not "
-                    "match any outstanding interrupt in `thread.interrupts`."
-                )
-        params = {
-            "interrupt_id": match["interrupt_id"],
-            "namespace": match["namespace"],
-            "response": response,
-        }
-        return self._owner._send_command("input.respond", params)
+                if match is None:
+                    raise RuntimeError(
+                        f"thread.run.respond: interrupt_id {interrupt_id!r} does not "
+                        "match any outstanding interrupt in `thread.interrupts`."
+                    )
+            params = {
+                "interrupt_id": match["interrupt_id"],
+                "namespace": match["namespace"],
+                "response": response,
+            }
+            result = self._owner._send_command("input.respond", params)
+            self._owner.interrupts[:] = [
+                entry
+                for entry in self._owner.interrupts
+                if entry["interrupt_id"] != match["interrupt_id"]
+            ]
+            # Execution resumes even when other interrupt IDs remain pending.
+            self._owner.interrupted = False
+            return result
 
 
 class _SyncValuesProjection:
@@ -1116,6 +1125,8 @@ class SyncThreadStream:
         self._next_command_id = 1
         self.interrupted: bool = False
         self.interrupts: list[InterruptPayload] = []
+        # Serialize response acknowledgement with new requests and terminal clear.
+        self._interrupts_lock = threading.Lock()
         self._lifecycle_watcher_thread: threading.Thread | None = None
         self._lifecycle_watcher_lock = threading.Lock()
         self._lifecycle_watcher_handle: SyncEventStreamHandle | None = None
@@ -1655,18 +1666,14 @@ class SyncThreadStream:
                     if isinstance(params, dict)
                     else [],
                 }
-                was_interrupted = self.interrupted
-                self.interrupts.append(payload)
-                self.interrupted = True
-                # On the rising edge of `interrupted`, push the terminal
-                # sentinel into every active projection subscription so their
-                # iterators exit cleanly. The run is paused — not done — so
-                # the shared SSE and fanout keep running; a subsequent
-                # `for snap in thread.values:` (or any other projection)
-                # registers a fresh subscription and resumes iteration once
-                # the consumer calls `run.respond(...)`.
-                if not was_interrupted:
-                    self._signal_paused()
+                with self._interrupts_lock:
+                    was_interrupted = self.interrupted
+                    self.interrupts.append(payload)
+                    self.interrupted = True
+                    # End active projection iterations while keeping the SSE
+                    # open for a fresh iteration after `run.respond(...)`.
+                    if not was_interrupted:
+                        self._signal_paused()
         elif method == "lifecycle":
             params = event.get("params") or {}
             data = params.get("data") if isinstance(params, dict) else None
@@ -1674,8 +1681,9 @@ class SyncThreadStream:
             if phase in ("started", "running"):
                 self._run_seen = True
             elif _is_root_terminal_lifecycle(event):
-                self.interrupted = False
-                self.interrupts = []
+                with self._interrupts_lock:
+                    self.interrupted = False
+                    self.interrupts = []
                 run_done = self._run_done
                 if run_done is not None and not run_done.done():
                     if phase == "failed":

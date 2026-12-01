@@ -630,7 +630,19 @@ async def test_run_respond_with_explicit_interrupt_id():
                 ]
             )
             thread.interrupted = True
+
+            fake.script_command_response(
+                {"type": "error", "error": "invalid_argument", "message": "Try again."}
+            )
+            with pytest.raises(RuntimeError, match="Try again"):
+                await thread.run.respond("rejected", interrupt_id="b")
+            assert [item["interrupt_id"] for item in thread.interrupts] == ["a", "b"]
+            assert thread.interrupted
+
+            fake.script_command_response({"type": "success", "result": {}})
             await thread.run.respond("pick", interrupt_id="b")
+            assert [item["interrupt_id"] for item in thread.interrupts] == ["a"]
+            assert not thread.interrupted
     assert fake.received_commands[-1]["params"]["interrupt_id"] == "b"
     assert fake.received_commands[-1]["params"]["namespace"] == []
 
