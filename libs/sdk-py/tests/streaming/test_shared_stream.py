@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from typing import Any, cast
 from unittest.mock import MagicMock
 
 import httpx
+import pytest
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
@@ -72,6 +75,81 @@ async def test_rotation_when_new_subscription_widens_filter():
             await thread._reconcile_stream({"channels": ["lifecycle", "values"]})
     # Rotation: two separate SSE requests were opened (old + new).
     assert len(fake.stream_request_bodies) >= 2
+
+
+async def test_cancelled_widening_does_not_stall_later_subscription():
+    widening_requested = asyncio.Event()
+    release_headers = asyncio.Event()
+    retry_started = asyncio.Event()
+    keep_open = asyncio.Event()
+    first_value = values_event(seq=1)
+    update = {
+        "method": "updates",
+        "event_id": "update-2",
+        "seq": 2,
+        "params": {"namespace": [], "data": {"node": {"answer": 42}}},
+    }
+
+    class LiveResponse(httpx.AsyncByteStream):
+        def __init__(self, event: dict[str, Any]) -> None:
+            self.event = event
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield f"data: {json.dumps(self.event)}\n\n".encode()
+            await keep_open.wait()
+
+    async def server(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/threads/t-1/stream/events"
+        channels = set(json.loads(request.content)["channels"])
+        headers = {"content-type": "text/event-stream"}
+        if channels == {"lifecycle", "input"}:
+            return httpx.Response(200, headers=headers, content=b"")
+        if channels == {"lifecycle", "values"}:
+            return httpx.Response(
+                200, headers=headers, stream=LiveResponse(first_value)
+            )
+        assert channels == {"lifecycle", "updates", "values"}
+        widening_requested.set()
+        await release_headers.wait()
+        return httpx.Response(200, headers=headers, stream=LiveResponse(update))
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(server), base_url="http://test"
+    ) as raw:
+        threads = ThreadsClient(HttpClient(raw))
+        async with threads.stream(thread_id="t-1", assistant_id="agent") as thread:
+            values = cast("AsyncGenerator[Any, None]", thread.subscribe(["values"]))
+
+            async def receive_update(started: asyncio.Event | None = None):
+                updates = cast(
+                    "AsyncGenerator[Any, None]", thread.subscribe(["updates"])
+                )
+                async with aclosing(updates):
+                    if started is not None:
+                        started.set()
+                    return await anext(updates)
+
+            async with aclosing(values):
+                assert await asyncio.wait_for(anext(values), 2) == first_value
+                widening = asyncio.create_task(receive_update())
+                try:
+                    await asyncio.wait_for(widening_requested.wait(), 2)
+                    widening.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await widening
+
+                    retry = asyncio.create_task(receive_update(retry_started))
+                    try:
+                        await asyncio.wait_for(retry_started.wait(), 2)
+                        release_headers.set()
+                        assert await asyncio.wait_for(retry, 1) == update
+                    finally:
+                        retry.cancel()
+                        await asyncio.gather(retry, return_exceptions=True)
+                finally:
+                    release_headers.set()
+                    widening.cancel()
+                    await asyncio.gather(widening, return_exceptions=True)
 
 
 async def test_no_rotation_when_existing_filter_covers_new_subscription():

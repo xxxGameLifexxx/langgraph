@@ -41,7 +41,11 @@ from langgraph_sdk.stream.errors import (
     protocol_error,
     stream_error_frame,
 )
-from langgraph_sdk.stream.subscription import compute_union_filter, infer_channel
+from langgraph_sdk.stream.subscription import (
+    compute_union_filter,
+    filter_covers,
+    infer_channel,
+)
 from langgraph_sdk.stream.transport import (
     AsyncProtocolTransport,
     EventStreamHandle,
@@ -1202,6 +1206,8 @@ class AsyncThreadStream:
         self._seen_event_ids = _SeenEventIds()
         self._shared_stream: EventStreamHandle | None = None
         self._shared_stream_filter: dict[str, Any] | None = None
+        self._shared_stream_lock = asyncio.Lock()
+        self._shared_stream_ready: asyncio.Future[None] | None = None
         self._fanout_task: asyncio.Task[None] | None = None
         self.interrupted: bool = False
         self.interrupts: list[InterruptPayload] = []
@@ -1306,6 +1312,12 @@ class AsyncThreadStream:
         if self._closed:
             return
         self._closed = True
+        if self._shared_stream_ready is not None:
+            # Closing the transport pump does not settle a pending ready
+            # future. Cancel the wait and let its owner dispose of the handle.
+            self._shared_stream_ready.cancel()
+            async with self._shared_stream_lock:
+                pass
         for handle in self._open_handles:
             await handle.close()
         # Cancel _run_done so thread.output doesn't wait forever on close.
@@ -1665,24 +1677,25 @@ class AsyncThreadStream:
             except Exception:
                 # Pump errored — fall through to error-handling/reconnect.
                 pass
-            if self._shared_stream is shared:
-                # No rotation happened; the stream genuinely ended. Check
-                # `shared.done` for a post-ready drop and, if so, attempt to
-                # reconnect with `since=<cursor>` so subscribers don't lose
-                # buffered events on a transient transport failure.
-                err = await shared.done
-                if (
-                    err is not None
-                    and not isinstance(err, asyncio.CancelledError)
-                    and not is_non_retryable_stream_error(err)
-                    and not self._closed
-                ):
-                    with contextlib.suppress(Exception):
-                        await shared.close()
-                    if await self._reconnect_shared_stream():
-                        continue
-                break
-            # Rotation: loop again to pick up the new _shared_stream.
+            if self._shared_stream is not shared:
+                continue
+            err = await shared.done
+            if (
+                err is not None
+                and not isinstance(err, asyncio.CancelledError)
+                and not is_non_retryable_stream_error(err)
+                and not self._closed
+            ):
+                with contextlib.suppress(Exception):
+                    await shared.close()
+                if await self._reconnect_shared_stream(shared):
+                    continue
+            # A replacement can still be opening when the incumbent ends
+            # or when the last reconnect attempt runs out.
+            async with self._shared_stream_lock:
+                if self._shared_stream is not shared:
+                    continue
+            break
 
         # Terminate consumers cleanly on shutdown / stream-end.
         for sub in self._subscriptions.values():
@@ -1698,40 +1711,30 @@ class AsyncThreadStream:
             )
         )
 
-    async def _reconnect_shared_stream(self) -> bool:
+    async def _reconnect_shared_stream(self, previous: EventStreamHandle) -> bool:
         """Attempt to reopen the shared stream after a post-ready transport drop.
 
         Returns:
-            `True` if a new stream was opened (caller should resume fanout),
+            `True` if a replacement is available (caller should resume fanout),
             `False` if all reconnect attempts were exhausted, the server
             rejected the stream with a non-retryable 4xx, or the controller
             was closed in the meantime.
         """
-        if self._transport is None:
-            return False
-        # Use the current shared-stream filter (latest computed union); if
-        # subscriptions changed during the drop, this picks up the new shape.
-        base_filter = self._shared_stream_filter
-        if base_filter is None:
-            return False
         for attempt in range(self._shared_max_reconnect_attempts):
-            if self._closed:
-                return False
-            stream_params: dict[str, Any] = dict(base_filter)
-            if self._cursor is not None:
-                stream_params["since"] = self._cursor
             try:
-                new_stream = self._transport.open_event_stream(stream_params)
-                await new_stream.ready
-            except asyncio.CancelledError:
-                raise
+                async with self._shared_stream_lock:
+                    if self._closed or self._shared_stream_filter is None:
+                        return False
+                    if self._shared_stream is not previous:
+                        return True
+                    self._shared_stream = await self._open_shared_stream(
+                        self._shared_stream_filter
+                    )
+                    return True
             except Exception as err:
                 if is_non_retryable_stream_error(err):
                     return False
                 await self._reconnect_sleep(attempt)
-                continue
-            self._shared_stream = new_stream
-            return True
         return False
 
     async def _reconcile_stream(self, candidate_filter: SubscribeParams) -> None:
@@ -1745,34 +1748,53 @@ class AsyncThreadStream:
         rotation (enabling correct peak-count tracking and dedup correctness).
         """
         await self._await_run_start_gate(timeout=self._run_start_timeout)
-        from langgraph_sdk.stream.subscription import filter_covers
-
         if self._transport is None:
             raise RuntimeError("AsyncThreadStream not entered — use `async with`.")
+        if self._closed:
+            raise asyncio.CancelledError
+        candidate = dict(candidate_filter)
+        if self._shared_stream_covers(candidate):
+            return
+        async with self._shared_stream_lock:
+            if self._closed:
+                raise asyncio.CancelledError
+            if self._shared_stream_covers(candidate):
+                return
+            new_filter = self._compute_current_union(extra=candidate_filter)
+            new_stream = await self._open_shared_stream(new_filter)
+            old_stream = self._shared_stream
+            self._shared_stream = new_stream
+            self._shared_stream_filter = new_filter
+            if old_stream is not None:
+                # Give fanout the ready handle before closing the incumbent.
+                asyncio.create_task(_close_after(old_stream))  # noqa: RUF006
 
-        if (
-            self._shared_stream is not None
-            and self._shared_stream_filter is not None
-            and filter_covers(self._shared_stream_filter, dict(candidate_filter))
-        ):
-            return  # Existing stream is sufficient.
+    def _shared_stream_covers(self, candidate: dict[str, Any]) -> bool:
+        current = self._shared_stream_filter
+        return current is not None and filter_covers(current, candidate)
 
-        new_filter = self._compute_current_union(extra=candidate_filter)
-        stream_params: dict[str, Any] = dict(new_filter)
+    async def _open_shared_stream(
+        self, stream_filter: dict[str, Any]
+    ) -> EventStreamHandle:
+        """Open a replacement while holding the shared stream lock."""
+        if self._transport is None:
+            raise RuntimeError("AsyncThreadStream not entered — use `async with`.")
+        stream_params = dict(stream_filter)
         if self._cursor is not None:
             stream_params["since"] = self._cursor
         new_stream = self._transport.open_event_stream(stream_params)
-        old_stream = self._shared_stream
-        self._shared_stream = new_stream
-        self._shared_stream_filter = new_filter
-        # Await the new stream's ready future so the HTTP connection is
-        # established before we schedule the old stream's close. This ensures
-        # old and new are simultaneously open during the rotation window.
-        await new_stream.ready
-        if old_stream is not None:
-            # Schedule the old stream's close as a separate task so the
-            # caller doesn't pay close() latency in the rotation hot path.
-            asyncio.create_task(_close_after(old_stream))  # noqa: RUF006
+        self._shared_stream_ready = new_stream.ready
+        try:
+            await new_stream.ready
+            if self._closed:
+                raise asyncio.CancelledError
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await new_stream.close()
+            raise
+        finally:
+            self._shared_stream_ready = None
+        return new_stream
 
     def _compute_current_union(
         self, extra: SubscribeParams | None = None
