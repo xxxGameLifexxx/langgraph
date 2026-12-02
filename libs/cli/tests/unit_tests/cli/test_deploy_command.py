@@ -1052,6 +1052,45 @@ def test_image_uri_updates_an_existing_external_deployment_without_any_docker_wo
     }
 
 
+def test_host_api_key_from_dotenv_is_not_sent_as_deployment_secrets(
+    deploy_project: DeployProject, tmp_path: Path
+) -> None:
+    fixture_header = "fixture-placeholder"
+    (tmp_path / ".env").write_text(
+        f"LANGGRAPH_HOST_API_KEY={fixture_header}\n", encoding="utf-8"
+    )
+    args = [
+        "deploy",
+        "--host-url",
+        CONTROL_PLANE_URL,
+        "--image-uri",
+        EXTERNAL_DIGEST,
+        "--no-input",
+        "--no-wait",
+    ]
+    runner = CliRunner()
+    created = runner.invoke(cli, [*args, "--name", "my-app"])
+    assert created.exit_code == 0, created.output
+
+    control_plane = deploy_project.control_plane
+    control_plane.existing_deployments = [
+        {"id": CREATED_ID, "name": "my-app", "source": "external_docker"}
+    ]
+    updated = runner.invoke(cli, [*args, "--agent-server-id", CREATED_ID])
+    assert updated.exit_code == 0, updated.output
+    assert all(
+        request.headers.get("X-Api-Key") == fixture_header
+        for request in control_plane.requests
+    )
+
+    create_secrets = control_plane.bodies[CREATE_DEPLOYMENT]["secrets"]
+    update_body = control_plane.bodies[_patch(CREATED_ID)]
+    update_secret_names = [item["name"] for item in update_body.get("secrets", [])]
+    has_replacement_secrets = "secrets" in update_body
+    assert not has_replacement_secrets, update_secret_names
+    assert [item["name"] for item in create_secrets] == []
+
+
 def test_image_uri_places_a_new_deployment_on_the_only_listener(
     deploy_project: DeployProject,
 ) -> None:

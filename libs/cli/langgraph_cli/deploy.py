@@ -829,7 +829,7 @@ def _secrets_from_env(
     """Convert env dict to secrets list, filtering reserved vars with warnings."""
     secrets: list[dict[str, str]] = []
     for name, value in env_vars.items():
-        if name in RESERVED_ENV_VARS:
+        if name in RESERVED_ENV_VARS or name in _API_KEY_ENV_NAMES:
             _get_emitter().note(f"Skipping reserved env var: {name}")
             continue
         if not value:
