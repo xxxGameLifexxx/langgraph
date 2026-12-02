@@ -50,6 +50,7 @@ from langgraph.checkpoint.base import (
     ChannelVersions,
     Checkpoint,
     CheckpointTuple,
+    get_checkpoint_id,
 )
 from langgraph.store.base import BaseStore
 from pydantic import BaseModel, TypeAdapter
@@ -1499,7 +1500,7 @@ class Pregel(
             saved,
             saver=checkpointer,
             recurse=subgraphs,
-            live=CONFIG_KEY_CHECKPOINT_ID not in config[CONF],
+            live=get_checkpoint_id(config) is None,
         )
 
     async def aget_state(
@@ -1524,7 +1525,7 @@ class Pregel(
             saved,
             saver=checkpointer,
             recurse=subgraphs,
-            live=CONFIG_KEY_CHECKPOINT_ID not in config[CONF],
+            live=get_checkpoint_id(config) is None,
         )
 
     def get_state_history(

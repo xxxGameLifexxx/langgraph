@@ -91,12 +91,18 @@ def _interrupt_values(interrupts: Any) -> list[str]:
 # --- Task A answered and finished, task B still paused ---
 
 
+@pytest.mark.parametrize(
+    "checkpoint_id_config", [{}, {"checkpoint_id": None}], ids=["omitted-id", "none-id"]
+)
 def test_finished_task_does_not_report_answered_interrupt(
-    sync_checkpointer: BaseCheckpointSaver, durability: Durability
+    sync_checkpointer: BaseCheckpointSaver,
+    durability: Durability,
+    checkpoint_id_config: dict[str, None],
 ) -> None:
     calls: Counter[str] = Counter()
     graph = _build_parallel(sync_checkpointer, calls)
     config = _config()
+    config["configurable"].update(checkpoint_id_config)
 
     graph.invoke({"log": []}, config, durability=durability)
     snapshot = graph.get_state(config)
@@ -110,6 +116,7 @@ def test_finished_task_does_not_report_answered_interrupt(
 
     snapshot = graph.get_state(config)
     assert _interrupt_values(snapshot.interrupts) == ["B"]
+    assert snapshot.values == {"log": ["a:yes"]}
     assert snapshot.next == ("b",)
     assert _task(snapshot, "a").interrupts == ()
     assert _task(snapshot, "a").result == {"log": ["a:yes"]}
@@ -119,6 +126,7 @@ def test_finished_task_does_not_report_answered_interrupt(
     # Reading the same checkpoint by id gives the record of the step: every task
     # in it, and every question asked, including the one A already answered.
     record = graph.get_state(snapshot.config)
+    assert record.values == {"log": []}
     assert sorted(record.next) == ["a", "b"]
     assert _interrupt_values(record.interrupts) == ["A1", "B"]
     assert _interrupt_values(_task(record, "a").interrupts) == ["A1"]
@@ -223,12 +231,17 @@ def test_resume_at_the_latest_checkpoint_does_not_rerun_finished_task(
     assert calls == {"a": 2, "b": 3}, "resuming B ran the finished A again"
 
 
+@pytest.mark.parametrize(
+    "checkpoint_id_config", [{}, {"checkpoint_id": None}], ids=["omitted-id", "none-id"]
+)
 async def test_finished_task_does_not_report_answered_interrupt_async(
     async_checkpointer: BaseCheckpointSaver,
+    checkpoint_id_config: dict[str, None],
 ) -> None:
     calls: Counter[str] = Counter()
     graph = _build_parallel(async_checkpointer, calls)
     config = _config()
+    config["configurable"].update(checkpoint_id_config)
 
     await graph.ainvoke({"log": []}, config)
     snapshot = await graph.aget_state(config)
@@ -238,14 +251,18 @@ async def test_finished_task_does_not_report_answered_interrupt_async(
 
     snapshot = await graph.aget_state(config)
     assert _interrupt_values(snapshot.interrupts) == ["B"]
+    assert snapshot.values == {"log": ["a:yes"]}
     assert snapshot.next == ("b",)
     assert _task(snapshot, "a").interrupts == ()
     assert _task(snapshot, "a").result == {"log": ["a:yes"]}
     assert _interrupt_values(_task(snapshot, "b").interrupts) == ["B"]
 
     record = await graph.aget_state(snapshot.config)
+    assert record.values == {"log": []}
+    assert sorted(record.next) == ["a", "b"]
     assert _interrupt_values(record.interrupts) == ["A1", "B"]
     assert _interrupt_values(_task(record, "a").interrupts) == ["A1"]
+    assert _task(record, "a").result == {"log": ["a:yes"]}
 
     result = await graph.ainvoke(
         Command(resume={_interrupt_by_value(snapshot, "B").id: "ok"}), config
