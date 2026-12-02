@@ -1015,8 +1015,40 @@ def _resolve_component_path_parents(path: pathlib.Path) -> pathlib.Path:
     """Resolve through the last `..`, keeping symlink names in the copied suffix."""
     for parent in path.parents:
         if parent.name == "..":
-            return parent.resolve(strict=True) / path.relative_to(parent)
+            return parent.resolve() / path.relative_to(parent)
     return path
+
+
+def _component_path_in_container(
+    path: pathlib.Path, config_dir: pathlib.Path, local_deps: LocalDeps
+) -> str | None:
+    """Map a validated component file through its declared package's copy root."""
+    normalized = _resolve_component_path_parents(path)
+    # Faux packages take precedence over real packages.
+    for is_faux, packages in (
+        (True, local_deps.faux_pkgs),
+        (False, local_deps.real_pkgs),
+    ):
+        for root, (declaration, destination) in packages.items():
+            if normalized.is_relative_to(root):
+                relative_root = root
+            elif normalized != path:
+                # The declared root may be a symlink to the copied root.
+                declared_root = _resolve_component_path_parents(
+                    config_dir / declaration
+                )
+                if (
+                    not normalized.is_relative_to(declared_root)
+                    or declared_root.resolve() != root
+                ):
+                    continue
+                relative_root = declared_root
+            else:
+                continue
+            if not is_faux:
+                destination = f"/deps/{root.name}"
+            return f"{destination}/{normalized.relative_to(relative_root)}"
+    return None
 
 
 def _update_auth_path(
@@ -1036,23 +1068,11 @@ def _update_auth_path(
         raise FileNotFoundError(f"Auth file not found: {resolved} (from {path_str})")
     if not resolved.is_file():
         raise IsADirectoryError(f"Auth path must be a file: {resolved}")
-    resolved = _resolve_component_path_parents(resolved)
-
-    # Check faux packages first (higher priority)
-    for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
-        if resolved.is_relative_to(faux_path):
-            new_path = f"{destpath}/{resolved.relative_to(faux_path)}:{attr_str}"
-            auth_conf["path"] = new_path
-            return
-
-    # Check real packages
-    for real_path in local_deps.real_pkgs:
-        if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
-            auth_conf["path"] = new_path
-            return
+    if container_path := _component_path_in_container(
+        resolved, config_path.parent, local_deps
+    ):
+        auth_conf["path"] = f"{container_path}:{attr_str}"
+        return
 
     raise ValueError(
         f"Auth file '{resolved}' not covered by dependencies.\n"
@@ -1080,23 +1100,11 @@ def _update_encryption_path(
         )
     if not resolved.is_file():
         raise IsADirectoryError(f"Encryption path must be a file: {resolved}")
-    resolved = _resolve_component_path_parents(resolved)
-
-    # Check faux packages first (higher priority)
-    for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
-        if resolved.is_relative_to(faux_path):
-            new_path = f"{destpath}/{resolved.relative_to(faux_path)}:{attr_str}"
-            encryption_conf["path"] = new_path
-            return
-
-    # Check real packages
-    for real_path in local_deps.real_pkgs:
-        if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
-            encryption_conf["path"] = new_path
-            return
+    if container_path := _component_path_in_container(
+        resolved, config_path.parent, local_deps
+    ):
+        encryption_conf["path"] = f"{container_path}:{attr_str}"
+        return
 
     raise ValueError(
         f"Encryption file '{resolved}' not covered by dependencies.\n"
@@ -1124,23 +1132,11 @@ def _update_priority_path(
         )
     if not resolved.is_file():
         raise IsADirectoryError(f"Priority path must be a file: {resolved}")
-    resolved = _resolve_component_path_parents(resolved)
-
-    # Check faux packages first (they take precedence)
-    for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
-        if resolved.is_relative_to(faux_path):
-            new_path = f"{destpath}/{resolved.relative_to(faux_path)}:{attr_str}"
-            priority_conf["path"] = new_path
-            return
-
-    # Check real packages
-    for real_path in local_deps.real_pkgs:
-        if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
-            priority_conf["path"] = new_path
-            return
+    if container_path := _component_path_in_container(
+        resolved, config_path.parent, local_deps
+    ):
+        priority_conf["path"] = f"{container_path}:{attr_str}"
+        return
 
     raise ValueError(
         f"Priority file '{resolved}' not covered by dependencies.\n"
@@ -1170,23 +1166,11 @@ def _update_checkpointer_path(
         )
     if not resolved.is_file():
         raise IsADirectoryError(f"Checkpointer path must be a file: {resolved}")
-    resolved = _resolve_component_path_parents(resolved)
-
-    # Check faux packages first (higher priority)
-    for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
-        if resolved.is_relative_to(faux_path):
-            new_path = f"{destpath}/{resolved.relative_to(faux_path)}:{attr_str}"
-            checkpointer_conf["path"] = new_path
-            return
-
-    # Check real packages
-    for real_path in local_deps.real_pkgs:
-        if resolved.is_relative_to(real_path):
-            new_path = (
-                f"/deps/{real_path.name}/{resolved.relative_to(real_path)}:{attr_str}"
-            )
-            checkpointer_conf["path"] = new_path
-            return
+    if container_path := _component_path_in_container(
+        resolved, config_path.parent, local_deps
+    ):
+        checkpointer_conf["path"] = f"{container_path}:{attr_str}"
+        return
 
     raise ValueError(
         f"Checkpointer file '{resolved}' not covered by dependencies.\n"

@@ -1307,15 +1307,31 @@ def test_dockerfile_command_basic() -> None:
         assert save_path.exists()
 
 
-@pytest.mark.parametrize("section", ["auth", "encryption", "priority", "checkpointer"])
+@pytest.mark.parametrize(
+    ("section", "symlinked_package"),
+    [
+        pytest.param("auth", False, id="auth"),
+        pytest.param("encryption", False, id="encryption"),
+        pytest.param("priority", False, id="priority"),
+        pytest.param("checkpointer", False, id="checkpointer"),
+        pytest.param("priority", True, id="priority-symlinked-package"),
+    ],
+)
 def test_dockerfile_command_component_in_shared_package(
-    tmp_path: Path, section: str
+    tmp_path: Path, section: str, symlinked_package: bool
 ) -> None:
     agent = tmp_path / "apps" / "agent"
     agent.mkdir(parents=True)
     (agent / "agent.py").touch()
-    shared = tmp_path / "libs" / "shared"
+    shared = tmp_path / ("packages" if symlinked_package else "libs") / "shared"
     shared.mkdir(parents=True)
+    if symlinked_package:
+        alias = tmp_path / "libs" / "shared"
+        alias.parent.mkdir()
+        try:
+            alias.symlink_to("../packages/shared", target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("Directory symlinks unavailable")
     (shared / "pyproject.toml").write_text(
         '[project]\nname = "shared"\nversion = "0.1.0"\n', encoding="utf-8"
     )
