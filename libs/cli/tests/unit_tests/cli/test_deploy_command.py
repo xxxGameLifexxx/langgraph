@@ -1068,7 +1068,7 @@ def test_host_api_key_from_dotenv_is_not_sent_as_deployment_secrets(
         "--no-input",
         "--no-wait",
     ]
-    runner = CliRunner()
+    runner = CliRunner(env={"LANGGRAPH_HOST_API_KEY": None})
     created = runner.invoke(cli, [*args, "--name", "my-app"])
     assert created.exit_code == 0, created.output
 
