@@ -217,6 +217,40 @@ class TestMemorySaver:
         ]
         assert len(search_results_4) == 0
 
+    def test_list_while_adding_namespace(self) -> None:
+        root: RunnableConfig = {
+            "configurable": {"thread_id": "thread-2", "checkpoint_ns": ""}
+        }
+        older = self.memory_saver.put(root, self.chkpnt_1, {}, {})
+        newer = self.memory_saver.put(root, self.chkpnt_2, {}, {})
+
+        history = self.memory_saver.list(root)
+        assert next(history).config == newer
+        inner = self.memory_saver.put(self.config_3, self.chkpnt_3, {}, {})
+        assert [checkpoint.config for checkpoint in history] == [older]
+
+        thread: RunnableConfig = {"configurable": {"thread_id": "thread-2"}}
+        assert [checkpoint.config for checkpoint in self.memory_saver.list(thread)] == [
+            newer,
+            older,
+            inner,
+        ]
+
+    async def test_alist_while_adding_thread(self) -> None:
+        first = await self.memory_saver.aput(self.config_1, self.chkpnt_1, {}, {})
+        second = await self.memory_saver.aput(self.config_2, self.chkpnt_2, {}, {})
+
+        history = self.memory_saver.alist(None)
+        assert (await anext(history)).config == first
+        new_thread: RunnableConfig = {
+            "configurable": {"thread_id": "thread-3", "checkpoint_ns": ""}
+        }
+        third = await self.memory_saver.aput(new_thread, self.chkpnt_3, {}, {})
+        assert [checkpoint.config async for checkpoint in history] == [second]
+        assert [
+            checkpoint.config async for checkpoint in self.memory_saver.alist(None)
+        ] == [first, second, third]
+
 
 async def test_memory_saver() -> None:
     memory_saver = InMemorySaver()

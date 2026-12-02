@@ -592,13 +592,19 @@ class InMemorySaver(
         Yields:
             An iterator of matching checkpoint tuples.
         """
-        thread_ids = (config["configurable"]["thread_id"],) if config else self.storage
         config_checkpoint_ns = (
             config["configurable"].get("checkpoint_ns") if config else None
         )
         config_checkpoint_id = get_checkpoint_id(config) if config else None
-        for thread_id in thread_ids:
-            for checkpoint_ns in self.storage[thread_id].keys():
+        # Checkpoint writes can add threads or namespaces between yields.
+        if config:
+            thread_id = config["configurable"]["thread_id"]
+            threads = [(thread_id, self.storage[thread_id])]
+        else:
+            threads = list(self.storage.items())
+
+        for thread_id, namespaces in threads:
+            for checkpoint_ns, checkpoints in list(namespaces.items()):
                 if (
                     config_checkpoint_ns is not None
                     and checkpoint_ns != config_checkpoint_ns
@@ -610,7 +616,7 @@ class InMemorySaver(
                     metadata_b,
                     parent_checkpoint_id,
                 ) in sorted(
-                    self.storage[thread_id][checkpoint_ns].items(),
+                    checkpoints.items(),
                     key=lambda x: x[0],
                     reverse=True,
                 ):
