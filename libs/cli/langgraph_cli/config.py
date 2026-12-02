@@ -1011,6 +1011,14 @@ def _update_graph_paths(
                 config["graphs"][graph_id] = f"{module_str}:{attr_str}"
 
 
+def _resolve_component_path_parents(path: pathlib.Path) -> pathlib.Path:
+    """Resolve through the last `..`, keeping symlink names in the copied suffix."""
+    for parent in path.parents:
+        if parent.name == "..":
+            return parent.resolve(strict=True) / path.relative_to(parent)
+    return path
+
+
 def _update_auth_path(
     config_path: pathlib.Path, config: Config, local_deps: LocalDeps
 ) -> None:
@@ -1023,11 +1031,12 @@ def _update_auth_path(
     if not sep or not module_str.startswith("."):
         return  # Already validated or absolute path
 
-    resolved = (config_path.parent / module_str).resolve()
+    resolved = config_path.parent / module_str
     if not resolved.exists():
         raise FileNotFoundError(f"Auth file not found: {resolved} (from {path_str})")
     if not resolved.is_file():
         raise IsADirectoryError(f"Auth path must be a file: {resolved}")
+    resolved = _resolve_component_path_parents(resolved)
 
     # Check faux packages first (higher priority)
     for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
@@ -1064,13 +1073,14 @@ def _update_encryption_path(
     if not sep or not module_str.startswith("."):
         return  # Already validated or absolute path
 
-    resolved = (config_path.parent / module_str).resolve()
+    resolved = config_path.parent / module_str
     if not resolved.exists():
         raise FileNotFoundError(
             f"Encryption file not found: {resolved} (from {path_str})"
         )
     if not resolved.is_file():
         raise IsADirectoryError(f"Encryption path must be a file: {resolved}")
+    resolved = _resolve_component_path_parents(resolved)
 
     # Check faux packages first (higher priority)
     for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
@@ -1107,13 +1117,14 @@ def _update_priority_path(
     if not sep or not module_str.startswith("."):
         return  # Already validated or absolute path
 
-    resolved = (config_path.parent / module_str).resolve()
+    resolved = config_path.parent / module_str
     if not resolved.exists():
         raise FileNotFoundError(
             f"Priority file not found: {resolved} (from {path_str})"
         )
     if not resolved.is_file():
         raise IsADirectoryError(f"Priority path must be a file: {resolved}")
+    resolved = _resolve_component_path_parents(resolved)
 
     # Check faux packages first (they take precedence)
     for faux_path, (_, destpath) in local_deps.faux_pkgs.items():
@@ -1152,13 +1163,14 @@ def _update_checkpointer_path(
     if not sep or not module_str.startswith("."):
         return  # Already validated or absolute path
 
-    resolved = (config_path.parent / module_str).resolve()
+    resolved = config_path.parent / module_str
     if not resolved.exists():
         raise FileNotFoundError(
             f"Checkpointer file not found: {resolved} (from {path_str})"
         )
     if not resolved.is_file():
         raise IsADirectoryError(f"Checkpointer path must be a file: {resolved}")
+    resolved = _resolve_component_path_parents(resolved)
 
     # Check faux packages first (higher priority)
     for faux_path, (_, destpath) in local_deps.faux_pkgs.items():

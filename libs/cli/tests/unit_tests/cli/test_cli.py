@@ -1345,6 +1345,55 @@ def test_dockerfile_command_component_in_shared_package(
     assert env_line == prefix + """'{"path": "/deps/shared/component.py:component"}'"""
 
 
+@pytest.mark.parametrize("parent", ["missing", "agent.py"])
+def test_dockerfile_command_checks_component_path_before_normalizing(
+    parent: str,
+) -> None:
+    component_path = f"./{parent}/../component.py:component"
+    config = {
+        "graphs": {"agent": "./agent.py:graph"},
+        "dependencies": ["."],
+        "priority": {"path": component_path},
+    }
+    with temporary_config_folder(config) as agent:
+        (agent / "agent.py").touch()
+        (agent / "component.py").touch()
+        result = CliRunner().invoke(
+            cli,
+            ["dockerfile", str(agent / "Dockerfile"), "-c", str(agent / "config.json")],
+        )
+
+        assert isinstance(result.exception, FileNotFoundError), result.output
+        assert component_path in str(result.exception)
+
+
+def test_dockerfile_command_preserves_component_symlink_path() -> None:
+    config = {
+        "graphs": {"agent": "./agent.py:graph"},
+        "dependencies": ["."],
+        "priority": {"path": "./tenant/component.py:component"},
+    }
+    with temporary_config_folder(config) as agent:
+        (agent / "agent.py").touch()
+        (agent / "component.py").touch()
+        (agent / "tenant").mkdir()
+        try:
+            (agent / "tenant" / "component.py").symlink_to("../component.py")
+        except (OSError, NotImplementedError):
+            pytest.skip("File symlinks unavailable")
+        save_path = agent / "Dockerfile"
+        result = CliRunner().invoke(
+            cli, ["dockerfile", str(save_path), "-c", str(agent / "config.json")]
+        )
+
+        assert result.exit_code == 0, result.output
+        dockerfile = save_path.read_text(encoding="utf-8")
+        path = (
+            f"/deps/outer-{agent.name}/src/{Path('tenant', 'component.py')}:component"
+        )
+        assert f"ENV LANGGRAPH_PRIORITY='{json.dumps({'path': path})}'" in dockerfile
+
+
 def test_dockerfile_command_new_style_config() -> None:
     """Test `dockerfile` command with a new style config.
 
