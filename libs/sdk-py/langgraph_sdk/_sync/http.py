@@ -163,8 +163,8 @@ class SyncHttpClient:
             try:
                 r.raise_for_status()
             except httpx.HTTPStatusError as e:
-                body = r.read().decode()
-                e.add_note(body)
+                r.read()
+                e.add_note(r.text)
                 raise e
             loc = r.headers.get("location")
             if reconnect_limit <= 0 or not loc:

@@ -162,8 +162,8 @@ class HttpClient:
             try:
                 r.raise_for_status()
             except httpx.HTTPStatusError as e:
-                body = (await r.aread()).decode()
-                e.add_note(body)
+                await r.aread()
+                e.add_note(r.text)
                 raise e
             loc = r.headers.get("location")
             if reconnect_limit <= 0 or not loc:

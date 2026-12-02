@@ -101,11 +101,19 @@ async def _wait(
         return SyncRunsClient(SyncHttpClient(client)).wait("t1", "agent", input={})
 
 
+LOCALIZED_503_MESSAGE = "Service momentanément indisponible"
+
 # What a server restart or a deploy looks like to the reconnect GET: each one is
 # retried after a backoff.
 RECONNECT_FAILURES = {
     "429": lambda request: httpx.Response(429, request=request),
     "503": lambda request: httpx.Response(503, request=request),
+    "503_latin1": lambda request: httpx.Response(
+        503,
+        request=request,
+        headers={"Content-Type": "text/plain; charset=iso-8859-1"},
+        content=LOCALIZED_503_MESSAGE.encode("iso-8859-1"),
+    ),
     "connect_error": _connect_error,
     "body_drops": lambda _request: httpx.Response(
         200,
@@ -135,18 +143,26 @@ async def test_wait_retries_a_failed_reconnect_after_a_backoff(
 
 @pytest.mark.usefixtures("no_sleep")
 @pytest.mark.parametrize("asynchronous", [False, True])
-async def test_wait_raises_after_five_failed_reconnects(asynchronous):
+@pytest.mark.parametrize(
+    ("failure", "expected_note"),
+    [("503", ""), ("503_latin1", LOCALIZED_503_MESSAGE)],
+    ids=["503", "503_latin1"],
+)
+async def test_wait_raises_after_five_failed_reconnects(
+    asynchronous, failure, expected_note
+):
     requests: list[httpx.Request] = []
     with (
         pytest.warns(UserWarning, match="attempting reconnect"),
-        pytest.raises(httpx.HTTPStatusError, match="503"),
+        pytest.raises(httpx.HTTPStatusError, match="503") as exc_info,
     ):
         await _wait(
-            _wait_handler(requests, [RECONNECT_FAILURES["503"]] * 5),
+            _wait_handler(requests, [RECONNECT_FAILURES[failure]] * 5),
             asynchronous=asynchronous,
         )
 
     assert len(requests) == 6
+    assert exc_info.value.__notes__ == [expected_note]
 
 
 @pytest.mark.usefixtures("no_sleep")
