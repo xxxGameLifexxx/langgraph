@@ -1023,7 +1023,7 @@ def _update_auth_path(
     if not sep or not module_str.startswith("."):
         return  # Already validated or absolute path
 
-    resolved = config_path.parent / module_str
+    resolved = (config_path.parent / module_str).resolve()
     if not resolved.exists():
         raise FileNotFoundError(f"Auth file not found: {resolved} (from {path_str})")
     if not resolved.is_file():
@@ -1064,7 +1064,7 @@ def _update_encryption_path(
     if not sep or not module_str.startswith("."):
         return  # Already validated or absolute path
 
-    resolved = config_path.parent / module_str
+    resolved = (config_path.parent / module_str).resolve()
     if not resolved.exists():
         raise FileNotFoundError(
             f"Encryption file not found: {resolved} (from {path_str})"
@@ -1107,7 +1107,7 @@ def _update_priority_path(
     if not sep or not module_str.startswith("."):
         return  # Already validated or absolute path
 
-    resolved = config_path.parent / module_str
+    resolved = (config_path.parent / module_str).resolve()
     if not resolved.exists():
         raise FileNotFoundError(
             f"Priority file not found: {resolved} (from {path_str})"
@@ -1152,7 +1152,7 @@ def _update_checkpointer_path(
     if not sep or not module_str.startswith("."):
         return  # Already validated or absolute path
 
-    resolved = config_path.parent / module_str
+    resolved = (config_path.parent / module_str).resolve()
     if not resolved.exists():
         raise FileNotFoundError(
             f"Checkpointer file not found: {resolved} (from {path_str})"

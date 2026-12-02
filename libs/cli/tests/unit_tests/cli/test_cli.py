@@ -1307,6 +1307,44 @@ def test_dockerfile_command_basic() -> None:
         assert save_path.exists()
 
 
+@pytest.mark.parametrize("section", ["auth", "encryption", "priority", "checkpointer"])
+def test_dockerfile_command_component_in_shared_package(
+    tmp_path: Path, section: str
+) -> None:
+    agent = tmp_path / "apps" / "agent"
+    agent.mkdir(parents=True)
+    (agent / "agent.py").touch()
+    shared = tmp_path / "libs" / "shared"
+    shared.mkdir(parents=True)
+    (shared / "pyproject.toml").write_text(
+        '[project]\nname = "shared"\nversion = "0.1.0"\n', encoding="utf-8"
+    )
+    (shared / "component.py").touch()
+    config_path = agent / "langgraph.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "graphs": {"agent": "./agent.py:graph"},
+                "dependencies": [".", "../../libs/shared"],
+                section: {"path": "../../libs/shared/component.py:component"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    save_path = agent / "Dockerfile"
+    result = CliRunner().invoke(
+        cli, ["dockerfile", str(save_path), "--config", str(config_path)]
+    )
+
+    assert result.exit_code == 0, result.output
+    dockerfile = save_path.read_text(encoding="utf-8")
+    assert "COPY --from=shared . /deps/shared" in dockerfile
+    prefix = f"ENV LANGGRAPH_{section.upper()}="
+    env_line = next(line for line in dockerfile.splitlines() if line.startswith(prefix))
+    assert env_line == prefix + """'{"path": "/deps/shared/component.py:component"}'"""
+
+
 def test_dockerfile_command_new_style_config() -> None:
     """Test `dockerfile` command with a new style config.
 
