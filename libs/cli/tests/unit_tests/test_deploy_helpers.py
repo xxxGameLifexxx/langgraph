@@ -1557,6 +1557,20 @@ class TestStoredPlacement:
             ),
             pytest.param(
                 StoredPlacement("listener-1", "a"),
+                RequestedPlacement("LISTENER-1", "a"),
+                False,
+                id="opaque_listener_is_case_sensitive",
+            ),
+            pytest.param(
+                StoredPlacement("urn:uuid:abc01234-5678-4abc-8def-123456789abc", "a"),
+                RequestedPlacement(
+                    "URN:UUID:ABC01234-5678-4ABC-8DEF-123456789ABC", "a"
+                ),
+                False,
+                id="nonstandard_listener_uuid_is_case_sensitive",
+            ),
+            pytest.param(
+                StoredPlacement("listener-1", "a"),
                 RequestedPlacement("listener-1", "b"),
                 False,
                 id="other_namespace",

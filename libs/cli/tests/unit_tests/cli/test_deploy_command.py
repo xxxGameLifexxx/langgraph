@@ -1427,6 +1427,32 @@ def test_create_only_flags_equal_to_the_stored_ones_update_the_agent_server(
     assert f"GET /v2/listeners/{LISTENER_ID}" not in deploy_project.timeline
 
 
+def test_listener_uuid_spelling_can_be_reused_after_creation(
+    deploy_project: DeployProject,
+) -> None:
+    listener_id = "abc01234-5678-4abc-8def-123456789abc"
+    supplied_id = listener_id.upper()
+    control_plane = deploy_project.control_plane
+    control_plane.listeners_by_id[supplied_id] = {**LISTENER, "id": listener_id}
+    args = ("--image-uri", EXTERNAL_DIGEST, "--listener-id", supplied_id)
+
+    created = deploy_project.run(*args)
+    assert created.exit_code == 0, created.output
+    assert f"GET /v2/listeners/{supplied_id}" in deploy_project.timeline
+    create_body = control_plane.bodies[CREATE_DEPLOYMENT]
+    assert create_body["source_config"]["listener_id"] == listener_id
+    control_plane.existing_deployments = [{"id": CREATED_ID, **create_body}]
+    deploy_project.timeline.clear()
+
+    updated = deploy_project.run(*args)
+    assert updated.exit_code == 0, updated.output
+    assert deploy_project.timeline == [LIST_DEPLOYMENTS, _patch(CREATED_ID)]
+    assert control_plane.bodies[_patch(CREATED_ID)] == {
+        "source_revision_config": {"image_uri": EXTERNAL_DIGEST},
+        "tracked_packages": TRACKED_PACKAGES,
+    }
+
+
 def test_an_agent_bound_upgrade_accepts_the_stored_listener(
     deploy_project: DeployProject,
 ) -> None:

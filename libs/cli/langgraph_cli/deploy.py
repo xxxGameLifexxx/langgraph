@@ -296,9 +296,22 @@ class StoredPlacement:
     k8s_namespace: str | None
 
     def allows(self, requested: RequestedPlacement) -> bool:
-        return requested.listener_id in (None, self.listener_id) and (
-            requested.k8s_namespace in (None, self.k8s_namespace)
-        )
+        if requested.k8s_namespace not in (None, self.k8s_namespace):
+            return False
+
+        listener_id = requested.listener_id
+        if listener_id is None or listener_id == self.listener_id:
+            return True
+
+        normalized = listener_id.lower()
+        if self.listener_id is None or normalized != self.listener_id.lower():
+            return False
+
+        # Fold case only for the standard hex-and-dash UUID spelling.
+        try:
+            return str(UUID(normalized)) == normalized
+        except ValueError:
+            return False
 
 
 def _describe_listeners(listeners: Sequence[Listener]) -> str:
