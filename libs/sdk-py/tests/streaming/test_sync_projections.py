@@ -14,6 +14,7 @@ from langchain_protocol import Event
 from langgraph_sdk._sync.http import SyncHttpClient
 from langgraph_sdk._sync.stream import SyncToolCallHandle
 from langgraph_sdk._sync.threads import SyncThreadsClient
+from langgraph_sdk.client import SyncLangGraphClient
 from streaming._events import (
     lifecycle_completed_event,
     lifecycle_errored_event,
@@ -604,6 +605,58 @@ def test_sync_tool_calls_subscription_resolves_output_before_yield():
             for call in thread.tool_calls:
                 outputs.append(call.output)  # resolved (blocking) on yield
     assert outputs == [{"ok": True}]
+
+
+def test_sync_tool_calls_fail_unfinished_output_before_yield_at_eof():
+    fake = SyncFakeServer()
+    fake.script(
+        [
+            lifecycle_started_event(seq=0),
+            tool_started_event(seq=1, tool_call_id="call-1", tool_name="search"),
+        ]
+    )
+    seen = []
+    with httpx.Client(transport=fake.transport, base_url="http://test") as raw:
+        threads = SyncLangGraphClient(raw).threads
+        with threads.stream(assistant_id="agent") as thread:
+            thread.run.start(input={})
+            for call in thread.tool_calls:
+                seen.append(call.tool_call_id)
+                assert call.done  # Reading output would block if still pending.
+                with pytest.raises(RuntimeError) as exc:
+                    _ = call.output
+                assert exc.value is call.error
+    assert seen == ["call-1"]
+
+
+def test_sync_tool_calls_finalize_handles_with_reused_id_at_eof():
+    fake = SyncFakeServer()
+    fake.script(
+        [
+            lifecycle_started_event(seq=0),
+            tool_started_event(seq=1, tool_call_id="call-1", tool_name="search"),
+            tool_started_event(seq=2, tool_call_id="call-1", tool_name="lookup"),
+            tool_finished_event(seq=3, tool_call_id="call-1", output="result"),
+        ]
+    )
+    with httpx.Client(transport=fake.transport, base_url="http://test") as raw:
+        threads = SyncLangGraphClient(raw).threads
+        with threads.stream(assistant_id="agent") as thread:
+            thread.run.start(input={})
+            calls = iter(thread.tool_calls)
+            first = next(calls)
+            assert first.name == "search"
+            assert first.done
+            with pytest.raises(RuntimeError) as exc:
+                _ = first.output
+            assert exc.value is first.error
+
+            second = next(calls)
+            assert second.name == "lookup"
+            assert second.tool_call_id == first.tool_call_id == "call-1"
+            assert second.done
+            assert second.output == "result"
+            assert list(calls) == []
 
 
 # ---------------------------------------------------------------------------

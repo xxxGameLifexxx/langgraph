@@ -582,10 +582,7 @@ class _SyncToolCallsProjection:
             while True:
                 item = sub.queue.get()
                 if item is None:
-                    # EOF: surface remaining handles (possibly incomplete) in start order.
-                    while pending:
-                        yield pending.pop(0)
-                    return
+                    break
                 for handle in decoder.feed(cast(dict[str, Any], item)):
                     self._thread._register_active_tool_call(handle)
                     registered.append(handle)
@@ -613,11 +610,12 @@ class _SyncToolCallsProjection:
                 if terminal_err is not None
                 else RuntimeError("Tool call stream closed before terminal tool event.")
             )
-            for handle in list(decoder._active.values()):
-                handle._fail(err)
             for handle in registered:
+                handle._fail(err)
                 self._thread._unregister_active_tool_call(handle)
             self._thread._unregister_subscription(sub.id)
+        # Fail unfinished calls before yielding so their outputs cannot block.
+        yield from pending
 
 
 class SyncScopedStreamHandle:
